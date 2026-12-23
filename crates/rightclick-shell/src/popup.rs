@@ -839,17 +839,32 @@ fn open_with_default_viewer(path: &std::path::Path) {
 }
 
 /// Non-blocking RAII handle for a companion preview popup thread.
-pub struct PopupHandle {
-    stop: Arc<AtomicBool>,
-    hwnd_raw: Arc<AtomicIsize>,
-}
+pub struct PopupHandle;
 
 impl PopupHandle {
-    /// Spawns a short-lived thread that waits for an active `#32768` menu
-    /// window on `explorer_thread_id`, decodes the thumbnail, docks beside the
-    /// menu, and exits automatically when the menu closes, a newer popup
-    /// supersedes it, or this handle is dropped.
-    pub fn spawn(path: PathBuf, explorer_thread_id: u32, dpi: u32) -> Self {
+    /// Closes any currently active preview popup immediately.
+    pub fn dismiss_active() {
+        ACTIVE_GENERATION.fetch_add(1, Ordering::AcqRel);
+        let prev_raw = ACTIVE_HWND.swap(0, Ordering::AcqRel);
+        if prev_raw != 0 {
+            // SAFETY: Posting `WM_CLOSE` is thread-safe and non-blocking.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(prev_raw as *mut c_void)),
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
+    /// Spawns a self-managing popup thread without tying its lifetime to the
+    /// COM `IContextMenu` object (which Explorer drops immediately when
+    /// `QueryContextMenu` adds 0 menu items). The thread waits for an active
+    /// `#32768` menu window on `explorer_thread_id`, docks beside it, and
+    /// exits automatically when the menu closes or a newer popup supersedes it.
+    pub fn spawn_detached(path: PathBuf, explorer_thread_id: u32, dpi: u32) {
         let generation = ACTIVE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
         let prev_raw = ACTIVE_HWND.swap(0, Ordering::AcqRel);
         if prev_raw != 0 {
@@ -882,24 +897,6 @@ impl PopupHandle {
 
         if spawned.is_err() {
             unlock_dll();
-        }
-
-        Self { stop, hwnd_raw }
-    }
-}
-
-impl Drop for PopupHandle {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let raw = self.hwnd_raw.swap(0, Ordering::AcqRel);
-        if raw != 0 {
-            let _ = ACTIVE_HWND.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
-            let hwnd = HWND(raw as *mut c_void);
-            // SAFETY: Posting `WM_CLOSE` is thread-safe and non-blocking; if the
-            // window was already destroyed Windows simply returns an error.
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
         }
     }
 }

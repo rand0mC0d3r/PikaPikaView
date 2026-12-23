@@ -116,12 +116,6 @@ fn open_primary_frame(path: &Path) -> Result<PrimaryFrame, String> {
     })
 }
 
-/// Reads an image's primary frame dimensions without scaling or decoding pixel data.
-pub fn read_image_dimensions(path: &Path) -> Result<(u32, u32), String> {
-    let primary = open_primary_frame(path)?;
-    Ok((primary.orig_w, primary.orig_h))
-}
-
 /// Decodes a supported image file into a premultiplied `32bppPBGRA` thumbnail bounded
 /// by `max_dim × max_dim` physical pixels while preserving aspect ratio.
 pub fn decode_thumbnail(path: &Path, max_dim: u32) -> Result<DecodedThumbnail, String> {
@@ -242,9 +236,4 @@ pub fn bgra_to_dib(width: u32, height: u32, bgra: &[u8]) -> Option<(HBITMAP, *mu
     }
 
     Some((hbitmap, bits_ptr))
-}
-
-/// Converts premultiplied `32bppPBGRA` pixel data into a top-down GDI `HBITMAP`.
-pub fn bgra_to_hbitmap(width: u32, height: u32, bgra: &[u8]) -> Option<HBITMAP> {
-    bgra_to_dib(width, height, bgra).map(|(hbitmap, _)| hbitmap)
 }
