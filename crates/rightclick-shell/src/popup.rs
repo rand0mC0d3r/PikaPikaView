@@ -52,14 +52,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, EnumThreadWindows, GWLP_USERDATA, GetClassNameW, GetClientRect, GetCursorPos,
     GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG,
-    MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    WH_MOUSE_LL, WHEEL_DELTA, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    IDC_ARROW, IDC_HAND, IDC_SIZEALL, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
+    MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage, RegisterClassW,
+    SM_CXDOUBLECLK, SM_CYDOUBLECLK, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WHEEL_DELTA, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY,
+    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR, w};
 
@@ -108,6 +108,7 @@ static ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_SCROLL_DRAGGING: AtomicBool = AtomicBool::new(false);
 static HOOK_OPEN_ON_CLICK: AtomicBool = AtomicBool::new(false);
+static HOOK_CAN_PAN: AtomicBool = AtomicBool::new(false);
 static HOOK_THUMB_PRESS: AtomicBool = AtomicBool::new(false);
 static HOOK_HAS_LAST_CLICK: AtomicBool = AtomicBool::new(false);
 static HOOK_LAST_CLICK_TIME: AtomicU32 = AtomicU32::new(0);
@@ -197,6 +198,10 @@ fn update_hook_rects(hwnd: HWND, state: &WindowState) {
         &HOOK_HSCROLL_RIGHT,
         &HOOK_HSCROLL_BOTTOM,
     );
+    HOOK_CAN_PAN.store(
+        state.vscroll_rect.is_some() || state.hscroll_rect.is_some(),
+        Ordering::Release,
+    );
 }
 
 unsafe extern "system" fn mouse_ll_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -265,7 +270,9 @@ unsafe extern "system" fn mouse_ll_hook_proc(code: i32, wparam: WPARAM, lparam: 
                         return LRESULT(1);
                     }
 
-                    let over_thumb = HOOK_OPEN_ON_CLICK.load(Ordering::Acquire)
+                    let can_pan = HOOK_CAN_PAN.load(Ordering::Acquire);
+                    let open_on_click = HOOK_OPEN_ON_CLICK.load(Ordering::Acquire);
+                    let over_thumb = (can_pan || open_on_click)
                         && pt_in_hook_rect(
                             info.pt.x,
                             info.pt.y,
@@ -275,41 +282,58 @@ unsafe extern "system" fn mouse_ll_hook_proc(code: i32, wparam: WPARAM, lparam: 
                             &HOOK_THUMB_BOTTOM,
                         );
                     if over_thumb {
-                        HOOK_THUMB_PRESS.store(true, Ordering::Release);
-                        let is_dblclk = if HOOK_HAS_LAST_CLICK.load(Ordering::Acquire) {
-                            let prev_time = HOOK_LAST_CLICK_TIME.load(Ordering::Relaxed);
-                            let prev_x = HOOK_LAST_CLICK_X.load(Ordering::Relaxed);
-                            let prev_y = HOOK_LAST_CLICK_Y.load(Ordering::Relaxed);
-                            let dt = info.time.wrapping_sub(prev_time);
-                            // SAFETY: Simple system metric queries with no preconditions.
-                            let (dbl_ms, dx_max, dy_max) = unsafe {
-                                (
-                                    GetDoubleClickTime(),
-                                    GetSystemMetrics(SM_CXDOUBLECLK).max(0) / 2,
-                                    GetSystemMetrics(SM_CYDOUBLECLK).max(0) / 2,
-                                )
+                        let is_dblclk =
+                            if open_on_click && HOOK_HAS_LAST_CLICK.load(Ordering::Acquire) {
+                                let prev_time = HOOK_LAST_CLICK_TIME.load(Ordering::Relaxed);
+                                let prev_x = HOOK_LAST_CLICK_X.load(Ordering::Relaxed);
+                                let prev_y = HOOK_LAST_CLICK_Y.load(Ordering::Relaxed);
+                                let dt = info.time.wrapping_sub(prev_time);
+                                // SAFETY: Simple system metric queries with no preconditions.
+                                let (dbl_ms, dx_max, dy_max) = unsafe {
+                                    (
+                                        GetDoubleClickTime(),
+                                        GetSystemMetrics(SM_CXDOUBLECLK).max(0) / 2,
+                                        GetSystemMetrics(SM_CYDOUBLECLK).max(0) / 2,
+                                    )
+                                };
+                                dt <= dbl_ms
+                                    && (info.pt.x - prev_x).abs() <= dx_max
+                                    && (info.pt.y - prev_y).abs() <= dy_max
+                            } else {
+                                false
                             };
-                            dt <= dbl_ms
-                                && (info.pt.x - prev_x).abs() <= dx_max
-                                && (info.pt.y - prev_y).abs() <= dy_max
-                        } else {
-                            false
-                        };
 
                         if is_dblclk {
                             HOOK_HAS_LAST_CLICK.store(false, Ordering::Release);
+                            HOOK_THUMB_PRESS.store(true, Ordering::Release);
                             // SAFETY: `PostMessageW` is thread-safe and non-blocking inside a hook.
                             unsafe {
                                 let _ =
                                     PostMessageW(target, WM_APP_OPEN_IMAGE, WPARAM(0), LPARAM(0));
                             }
                         } else {
-                            HOOK_LAST_CLICK_TIME.store(info.time, Ordering::Relaxed);
-                            HOOK_LAST_CLICK_X.store(info.pt.x, Ordering::Relaxed);
-                            HOOK_LAST_CLICK_Y.store(info.pt.y, Ordering::Relaxed);
-                            HOOK_HAS_LAST_CLICK.store(true, Ordering::Release);
+                            if open_on_click {
+                                HOOK_LAST_CLICK_TIME.store(info.time, Ordering::Relaxed);
+                                HOOK_LAST_CLICK_X.store(info.pt.x, Ordering::Relaxed);
+                                HOOK_LAST_CLICK_Y.store(info.pt.y, Ordering::Relaxed);
+                                HOOK_HAS_LAST_CLICK.store(true, Ordering::Release);
+                            }
+                            if can_pan {
+                                HOOK_SCROLL_DRAGGING.store(true, Ordering::Release);
+                                // SAFETY: `PostMessageW` is thread-safe and non-blocking inside a hook.
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        target,
+                                        WM_APP_SCROLL_DOWN,
+                                        WPARAM(info.pt.x as isize as usize),
+                                        LPARAM(info.pt.y as isize),
+                                    );
+                                }
+                            } else {
+                                HOOK_THUMB_PRESS.store(true, Ordering::Release);
+                            }
                         }
-                        // Consume thumbnail clicks so the `#32768` menu stays open for the second click.
+                        // Consume thumbnail clicks so the `#32768` menu stays open for dragging / double-clicking.
                         return LRESULT(1);
                     }
 
@@ -317,6 +341,22 @@ unsafe extern "system" fn mouse_ll_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 }
                 WM_MOUSEMOVE => {
                     if HOOK_SCROLL_DRAGGING.load(Ordering::Acquire) {
+                        if HOOK_HAS_LAST_CLICK.load(Ordering::Acquire) {
+                            let prev_x = HOOK_LAST_CLICK_X.load(Ordering::Relaxed);
+                            let prev_y = HOOK_LAST_CLICK_Y.load(Ordering::Relaxed);
+                            // SAFETY: Simple system metric queries with no preconditions.
+                            let (dx_max, dy_max) = unsafe {
+                                (
+                                    GetSystemMetrics(SM_CXDOUBLECLK).max(0) / 2,
+                                    GetSystemMetrics(SM_CYDOUBLECLK).max(0) / 2,
+                                )
+                            };
+                            if (info.pt.x - prev_x).abs() > dx_max
+                                || (info.pt.y - prev_y).abs() > dy_max
+                            {
+                                HOOK_HAS_LAST_CLICK.store(false, Ordering::Release);
+                            }
+                        }
                         // SAFETY: `PostMessageW` is thread-safe and non-blocking inside a hook.
                         // Intentionally forward to `CallNextHookEx` so the OS cursor moves freely.
                         unsafe {
@@ -689,8 +729,18 @@ impl Drop for PopupContent {
 
 #[derive(Clone, Copy)]
 enum ScrollDrag {
-    Vertical { grab_offset: i32 },
-    Horizontal { grab_offset: i32 },
+    Vertical {
+        grab_offset: i32,
+    },
+    Horizontal {
+        grab_offset: i32,
+    },
+    Pan {
+        start_x: i32,
+        start_y: i32,
+        start_scroll_x: i32,
+        start_scroll_y: i32,
+    },
 }
 
 struct WindowState {
@@ -844,6 +894,25 @@ fn apply_scroll_drag(hwnd: HWND, state: &mut WindowState, cx: i32, cy: i32) {
                     state.scroll_x = next_x;
                     changed = true;
                 }
+            }
+        }
+        ScrollDrag::Pan {
+            start_x,
+            start_y,
+            start_scroll_x,
+            start_scroll_y,
+        } => {
+            let max_scroll_x = (scaled_w - state.view_w).max(0);
+            let max_scroll_y = (scaled_h - state.view_h).max(0);
+            let next_x = (start_scroll_x - (cx - start_x)).clamp(0, max_scroll_x);
+            let next_y = (start_scroll_y - (cy - start_y)).clamp(0, max_scroll_y);
+            if next_x != state.scroll_x {
+                state.scroll_x = next_x;
+                changed = true;
+            }
+            if next_y != state.scroll_y {
+                state.scroll_y = next_y;
+                changed = true;
             }
         }
     }
@@ -1350,6 +1419,16 @@ unsafe extern "system" fn popup_wnd_proc(
                         };
                         state.drag = Some(ScrollDrag::Horizontal { grab_offset: grab });
                         apply_scroll_drag(hwnd, state, cx, cy);
+                    } else if (state.vscroll_rect.is_some() || state.hscroll_rect.is_some())
+                        && let Some(tr) = state.thumb_rect
+                        && pt_in_rect(cx, cy, tr)
+                    {
+                        state.drag = Some(ScrollDrag::Pan {
+                            start_x: cx,
+                            start_y: cy,
+                            start_scroll_x: state.scroll_x,
+                            start_scroll_y: state.scroll_y,
+                        });
                     }
                 }
             }
@@ -1701,14 +1780,21 @@ unsafe extern "system" fn popup_wnd_proc(
             if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
                 let state_ptr =
                     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
-                let over_thumb = if !state_ptr.is_null() {
+                let cursor_id = if !state_ptr.is_null() {
                     let state = unsafe { &*state_ptr };
-                    state.open_on_click && point_in_thumb_screen(hwnd, state.thumb_rect)
+                    let over_thumb = point_in_thumb_screen(hwnd, state.thumb_rect);
+                    let can_pan = state.vscroll_rect.is_some() || state.hscroll_rect.is_some();
+                    if over_thumb && can_pan {
+                        IDC_SIZEALL
+                    } else if over_thumb && state.open_on_click {
+                        IDC_HAND
+                    } else {
+                        IDC_ARROW
+                    }
                 } else {
-                    false
+                    IDC_ARROW
                 };
-                let cursor_id = if over_thumb { IDC_HAND } else { IDC_ARROW };
-                // SAFETY: `IDC_HAND` and `IDC_ARROW` are built-in system cursor resources.
+                // SAFETY: `IDC_SIZEALL`, `IDC_HAND`, and `IDC_ARROW` are built-in system cursor resources.
                 if let Ok(cursor) = unsafe { LoadCursorW(None, cursor_id) } {
                     unsafe {
                         SetCursor(Some(cursor));
@@ -1975,6 +2061,7 @@ fn run_popup_thread(
                 // double-clicking the thumbnail opens the image even while Explorer's
                 // `#32768` menu loop holds focus/capture.
                 HOOK_OPEN_ON_CLICK.store(state.open_on_click, Ordering::Release);
+                HOOK_CAN_PAN.store(false, Ordering::Release);
                 HOOK_THUMB_PRESS.store(false, Ordering::Release);
                 HOOK_HAS_LAST_CLICK.store(false, Ordering::Release);
                 HOOK_HWND.store(raw, Ordering::Release);
@@ -1998,6 +2085,7 @@ fn run_popup_thread(
                 HOOK_THUMB_PRESS.store(false, Ordering::Release);
                 HOOK_HAS_LAST_CLICK.store(false, Ordering::Release);
                 HOOK_OPEN_ON_CLICK.store(false, Ordering::Release);
+                HOOK_CAN_PAN.store(false, Ordering::Release);
                 if let Some(hook) = mouse_hook {
                     // SAFETY: Releases the hook installed above on the same thread.
                     unsafe {
