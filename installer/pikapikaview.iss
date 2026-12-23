@@ -1,5 +1,7 @@
 ; PikaPikaView Inno Setup Installer Script (per-user, no admin required)
 ;
+; Requires Inno Setup 6.6+ (for dynamic dark mode support).
+;
 ; Build examples:
 ;   ISCC.exe /DAppVersion=0.1.0 /DArch=arm64 installer\pikapikaview.iss
 ;   ISCC.exe /DAppVersion=0.1.0 /DArch=x64   installer\pikapikaview.iss
@@ -24,6 +26,7 @@
 
 #define AppName "PikaPikaView"
 #define AppClsid "{{A7AA0327-26DA-4EB4-9AEF-E0F214BEDB55}"
+#define AppRepoUrl "https://github.com/rand0mC0d3r/PikaPikaView"
 #define DllFile "rightclick_shell.dll"
 
 [Setup]
@@ -32,6 +35,15 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion} ({#Arch})
 AppPublisher=PikaPikaView
+AppPublisherURL={#AppRepoUrl}
+AppSupportURL={#AppRepoUrl}/issues
+AppUpdatesURL={#AppRepoUrl}/releases
+VersionInfoVersion={#AppVersion}.0
+VersionInfoCompany=PikaPikaView
+VersionInfoDescription=PikaPikaView Shell Extension Installer ({#Arch})
+VersionInfoProductName={#AppName}
+VersionInfoProductVersion={#AppVersion}
+VersionInfoCopyright=Copyright (C) PikaPikaView
 DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
@@ -41,22 +53,35 @@ ArchitecturesAllowed={#SetupArchAllowed}
 ArchitecturesInstallIn64BitMode={#SetupArch64Bit}
 OutputDir=..\dist
 OutputBaseFilename={#AppName}-{#AppVersion}-setup-{#Arch}
-Compression=lzma2/max
+Compression=lzma2/ultra64
 SolidCompression=yes
-WizardStyle=modern
+ShowLanguageDialog=no
+UsePreviousTasks=yes
+WizardStyle=modern dynamic
+WizardSizePercent=105,105
+SetupIconFile=pikapikaview.ico
+WizardImageFile=wizard-banner.bmp,wizard-banner-200.bmp
+WizardSmallImageFile=wizard-small.bmp,wizard-small-200.bmp
+WizardImageFileDynamicDark=wizard-banner-dark.bmp,wizard-banner-dark-200.bmp
+WizardSmallImageFileDynamicDark=wizard-small-dark.bmp,wizard-small-dark-200.bmp
 Uninstallable=yes
 CreateUninstallRegKey=yes
 UninstallDisplayName={#AppName} ({#Arch})
 UninstallDisplayIcon={app}\pikapikaview.ico
-SetupIconFile=pikapikaview.ico
-WizardImageFile=wizard-banner.bmp,wizard-banner-200.bmp
-WizardSmallImageFile=wizard-small.bmp,wizard-small-200.bmp
 LicenseFile=..\LICENSE
 CloseApplications=no
 RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+FinishedLabel=Setup has finished installing [name] on your computer.%n%nHow to use it:%nRight-click any supported image and choose "Show more options" (or press Shift+F10) to preview it in the classic context menu.
+FinishedLabelNoIcons=Setup has finished installing [name] on your computer.%n%nHow to use it:%nRight-click any supported image and choose "Show more options" (or press Shift+F10) to preview it in the classic context menu.
+
+[Tasks]
+Name: "ext_jpg"; Description: "JPEG images (.jpg, .jpeg)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
+Name: "ext_png"; Description: "PNG images (.png)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
 
 [Files]
 Source: "..\target\{#RustTarget}\release\{#DllFile}"; DestDir: "{app}"; Flags: ignoreversion restartreplace
@@ -74,10 +99,15 @@ Root: HKCU; Subkey: "Software\Classes\CLSID\{#AppClsid}"; ValueType: string; Val
 Root: HKCU; Subkey: "Software\Classes\CLSID\{#AppClsid}\InprocServer32"; ValueType: string; ValueName: ""; ValueData: "{app}\{#DllFile}"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\CLSID\{#AppClsid}\InprocServer32"; ValueType: string; ValueName: "ThreadingModel"; ValueData: "Apartment"
 
-; Register classic context menu handler for JPEG and PNG only
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpg\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.png\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey
+; Register classic context menu handler for selected image formats
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpg\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_jpg
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_jpg
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.png\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_png
+
+; Remove extension registrations if the user unchecked them during reinstall/upgrade
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpg\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_jpg')
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_jpg')
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.png\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_png')
 
 ; Clean up legacy handler names if present from earlier builds
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpg\ShellEx\ContextMenuHandlers\RustyClicks"; Flags: deletekey dontcreatekey
@@ -87,17 +117,96 @@ Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpg\ShellEx\Contex
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\ShellEx\ContextMenuHandlers\RightClick"; Flags: deletekey dontcreatekey
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.png\ShellEx\ContextMenuHandlers\RightClick"; Flags: deletekey dontcreatekey
 
+[InstallDelete]
+; Remove legacy Start Menu folders from earlier project names
+Type: filesandordirs; Name: "{autoprograms}\RustyClicks"
+Type: filesandordirs; Name: "{autoprograms}\RightClick"
+
+[Run]
+Filename: "{cmd}"; Parameters: "/c taskkill /F /IM explorer.exe >nul 2>&1 & timeout /t 1 /nobreak >nul & start """" explorer.exe"; Description: "Restart Windows Explorer now to activate {#AppName}"; Flags: postinstall nowait runhidden skipifsilent; Check: not ExplorerRestartedDuringUpgrade
+Filename: "{app}\README.md"; Description: "View README"; Flags: postinstall shellexec skipifsilent unchecked
+Filename: "{#AppRepoUrl}/releases"; Description: "Open GitHub Releases"; Flags: postinstall shellexec skipifsilent unchecked
+
 [UninstallDelete]
 Type: dirifempty; Name: "{app}"
+Type: filesandordirs; Name: "{autoprograms}\RustyClicks"
+Type: filesandordirs; Name: "{autoprograms}\RightClick"
 
 [Code]
 var
-  ExplorerStopped: Boolean;
+  ExplorerStoppedForInstall: Boolean;
+  ExplorerRestarted: Boolean;
+  ExplorerStoppedForUninstall: Boolean;
+
+function ExplorerRestartedDuringUpgrade(): Boolean;
+begin
+  Result := ExplorerRestarted;
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  ExplorerStoppedForInstall := False;
+  ExplorerRestarted := False;
+  Result := True;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+  ExistingDll: String;
+begin
+  Result := '';
+  ExistingDll := ExpandConstant('{app}\{#DllFile}');
+
+  if FileExists(ExistingDll) then
+  begin
+    if not WizardSilent() then
+    begin
+      MsgBox(
+        'An existing installation of {#AppName} was detected.' + #13#10 + #13#10 +
+        'Windows Explorer will briefly restart to replace {#DllFile} cleanly without requiring a reboot.',
+        mbInformation,
+        MB_OK
+      );
+    end;
+
+    if Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM explorer.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    begin
+      ExplorerStoppedForInstall := True;
+      Sleep(500);
+    end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if (CurStep = ssPostInstall) and ExplorerStoppedForInstall then
+  begin
+    Exec(ExpandConstant('{win}\explorer.exe'), '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
+    ExplorerStoppedForInstall := False;
+    ExplorerRestarted := True;
+  end;
+end;
 
 function InitializeUninstall(): Boolean;
 begin
-  ExplorerStopped := False;
+  ExplorerStoppedForUninstall := False;
   Result := True;
+
+  if not UninstallSilent() then
+  begin
+    if MsgBox(
+      'Windows Explorer will briefly restart to unload and remove {#AppName}.' + #13#10 + #13#10 +
+      'Continue uninstalling?',
+      mbConfirmation,
+      MB_YESNO
+    ) = IDNO then
+    begin
+      Result := False;
+    end;
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -109,13 +218,13 @@ begin
     { Stop Explorer so it releases rightclick_shell.dll before deletion }
     if Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM explorer.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     begin
-      ExplorerStopped := True;
+      ExplorerStoppedForUninstall := True;
       Sleep(500);
     end;
   end
-  else if (CurUninstallStep = usPostUninstall) and ExplorerStopped then
+  else if (CurUninstallStep = usPostUninstall) and ExplorerStoppedForUninstall then
   begin
     Exec(ExpandConstant('{win}\explorer.exe'), '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
-    ExplorerStopped := False;
+    ExplorerStoppedForUninstall := False;
   end;
 end;
