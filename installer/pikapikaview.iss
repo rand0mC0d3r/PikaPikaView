@@ -25,9 +25,11 @@
 #endif
 
 #define AppName "PikaPikaView"
+#define RawClsid "{A7AA0327-26DA-4EB4-9AEF-E0F214BEDB55}"
 #define AppClsid "{{A7AA0327-26DA-4EB4-9AEF-E0F214BEDB55}"
 #define AppRepoUrl "https://github.com/rand0mC0d3r/PikaPikaView"
 #define DllFile "rightclick_shell.dll"
+#define ConfigureExe "PikaPikaView-Configure.exe"
 
 [Setup]
 AppId={{A7AA0327-26DA-4EB4-9AEF-E0F214BEDB55}
@@ -56,7 +58,6 @@ OutputBaseFilename={#AppName}-{#AppVersion}-setup-{#Arch}
 Compression=lzma2/ultra64
 SolidCompression=yes
 ShowLanguageDialog=no
-UsePreviousTasks=yes
 WizardStyle=modern dynamic
 WizardSizePercent=105,105
 SetupIconFile=pikapikaview.ico
@@ -76,22 +77,8 @@ RestartApplications=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
-FinishedLabel=Setup has finished installing [name] on your computer.%n%nHow to use it:%nRight-click any supported image and choose "Show more options" (or press Shift+F10) to preview it in the classic context menu.
-FinishedLabelNoIcons=Setup has finished installing [name] on your computer.%n%nHow to use it:%nRight-click any supported image and choose "Show more options" (or press Shift+F10) to preview it in the classic context menu.
-
-[Tasks]
-Name: "ext_jpg"; Description: "JPEG images (.jpg, .jpeg)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
-Name: "ext_png"; Description: "PNG images (.png)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
-Name: "ext_bmp"; Description: "BMP images (.bmp, .dib)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
-Name: "ext_gif"; Description: "GIF images (.gif)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
-Name: "ext_tiff"; Description: "TIFF images (.tif, .tiff)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
-Name: "ext_ico"; Description: "ICO icons (.ico)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
-Name: "ext_jxr"; Description: "JPEG XR images (.jxr, .hdp, .wdp)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
-Name: "open_on_click"; Description: "Open image in default viewer when clicking the preview"; GroupDescription: "Behavior:"; Flags: checkedonce
-Name: "size_192"; Description: "Small (192 px)"; GroupDescription: "Preview size:"; Flags: exclusive unchecked
-Name: "size_256"; Description: "Default (256 px)"; GroupDescription: "Preview size:"; Flags: exclusive
-Name: "size_384"; Description: "Large (384 px)"; GroupDescription: "Preview size:"; Flags: exclusive unchecked
-Name: "size_512"; Description: "Extra large (512 px)"; GroupDescription: "Preview size:"; Flags: exclusive unchecked
+FinishedLabel=Setup has finished configuring [name] on your computer.%n%nHow to use it:%nRight-click any supported image and choose "Show more options" (or press Shift+F10) to preview it in the classic context menu.%n%nYou can change formats, behavior, or preview size anytime via "Configure PikaPikaView" in the Start Menu or "Modify" in Installed apps.
+FinishedLabelNoIcons=Setup has finished configuring [name] on your computer.%n%nHow to use it:%nRight-click any supported image and choose "Show more options" (or press Shift+F10) to preview it in the classic context menu.%n%nYou can change formats, behavior, or preview size anytime via "Modify" in Installed apps.
 
 [Files]
 Source: "..\target\{#RustTarget}\release\{#DllFile}"; DestDir: "{app}"; Flags: ignoreversion restartreplace
@@ -100,7 +87,8 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-; Expose the uninstaller in the Start Menu (and Windows Search)
+; Expose Configure and Uninstall in the Start Menu (and Windows Search)
+Name: "{autoprograms}\{#AppName}\Configure {#AppName}"; Filename: "{app}\{#ConfigureExe}"; Parameters: "/modify"
 Name: "{autoprograms}\{#AppName}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 
 [Registry]
@@ -109,41 +97,44 @@ Root: HKCU; Subkey: "Software\Classes\CLSID\{#AppClsid}"; ValueType: string; Val
 Root: HKCU; Subkey: "Software\Classes\CLSID\{#AppClsid}\InprocServer32"; ValueType: string; ValueName: ""; ValueData: "{app}\{#DllFile}"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\CLSID\{#AppClsid}\InprocServer32"; ValueType: string; ValueName: "ThreadingModel"; ValueData: "Apartment"
 
+; Register "Modify" in Windows Settings -> Installed apps
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppClsid}_is1"; ValueType: string; ValueName: "ModifyPath"; ValueData: """{app}\{#ConfigureExe}"" /modify"; Flags: uninsdeletevalue
+
 ; Register classic context menu handler for selected image formats
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpg\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_jpg
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_jpg
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.png\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_png
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.bmp\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_bmp
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.dib\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_bmp
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.gif\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_gif
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.tif\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_tiff
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.tiff\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_tiff
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.ico\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_ico
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jxr\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_jxr
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.hdp\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_jxr
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.wdp\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_jxr
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpg\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Check: IsFormatSelected(0)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Check: IsFormatSelected(0)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.png\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Check: IsFormatSelected(1)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.bmp\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Check: IsFormatSelected(2)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.dib\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Check: IsFormatSelected(2)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.gif\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Check: IsFormatSelected(3)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.tif\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Check: IsFormatSelected(4)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.tiff\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Check: IsFormatSelected(4)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.ico\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Check: IsFormatSelected(5)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jxr\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Check: IsFormatSelected(6)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.hdp\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Check: IsFormatSelected(6)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.wdp\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Check: IsFormatSelected(6)
 
-; Remove extension registrations if the user unchecked them during reinstall/upgrade
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpg\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_jpg')
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_jpg')
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.png\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_png')
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.bmp\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_bmp')
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.dib\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_bmp')
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.gif\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_gif')
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.tif\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_tiff')
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.tiff\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_tiff')
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.ico\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_ico')
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jxr\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_jxr')
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.hdp\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_jxr')
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.wdp\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_jxr')
+; Remove extension registrations if the user unchecked them during reinstall/modify
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpg\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not IsFormatSelected(0)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not IsFormatSelected(0)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.png\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not IsFormatSelected(1)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.bmp\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not IsFormatSelected(2)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.dib\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not IsFormatSelected(2)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.gif\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not IsFormatSelected(3)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.tif\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not IsFormatSelected(4)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.tiff\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not IsFormatSelected(4)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.ico\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not IsFormatSelected(5)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jxr\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not IsFormatSelected(6)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.hdp\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not IsFormatSelected(6)
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.wdp\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not IsFormatSelected(6)
 
-; Behavior preferences (read dynamically by PikaPikaView)
-Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "OpenOnClick"; ValueData: "1"; Flags: uninsdeletekey; Tasks: open_on_click
-Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "OpenOnClick"; ValueData: "0"; Flags: uninsdeletekey; Check: not WizardIsTaskSelected('open_on_click')
-Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "PreviewSize"; ValueData: "192"; Flags: uninsdeletekey; Tasks: size_192
-Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "PreviewSize"; ValueData: "256"; Flags: uninsdeletekey; Tasks: size_256
-Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "PreviewSize"; ValueData: "384"; Flags: uninsdeletekey; Tasks: size_384
-Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "PreviewSize"; ValueData: "512"; Flags: uninsdeletekey; Tasks: size_512
+; Behavior and preview size preferences (read dynamically by PikaPikaView)
+Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "OpenOnClick"; ValueData: "1"; Flags: uninsdeletekey; Check: IsOpenOnClickSelected
+Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "OpenOnClick"; ValueData: "0"; Flags: uninsdeletekey; Check: not IsOpenOnClickSelected
+Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "PreviewSize"; ValueData: "192"; Flags: uninsdeletekey; Check: IsPreviewSizeSelected(0)
+Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "PreviewSize"; ValueData: "256"; Flags: uninsdeletekey; Check: IsPreviewSizeSelected(1)
+Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "PreviewSize"; ValueData: "384"; Flags: uninsdeletekey; Check: IsPreviewSizeSelected(2)
+Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "PreviewSize"; ValueData: "512"; Flags: uninsdeletekey; Check: IsPreviewSizeSelected(3)
 
 ; Clean up legacy handler names if present from earlier builds
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpg\ShellEx\ContextMenuHandlers\RustyClicks"; Flags: deletekey dontcreatekey
@@ -160,30 +151,177 @@ Type: filesandordirs; Name: "{autoprograms}\RightClick"
 
 [Run]
 Filename: "{cmd}"; Parameters: "/c taskkill /F /IM explorer.exe >nul 2>&1 & timeout /t 1 /nobreak >nul & start """" explorer.exe"; Description: "Restart Windows Explorer now to activate {#AppName}"; Flags: postinstall nowait runhidden skipifsilent; Check: not ExplorerRestartedDuringUpgrade
-Filename: "{app}\README.md"; Description: "View README"; Flags: postinstall shellexec skipifsilent unchecked
-Filename: "{#AppRepoUrl}/releases"; Description: "Open GitHub Releases"; Flags: postinstall shellexec skipifsilent unchecked
+Filename: "{app}\README.md"; Description: "View README"; Flags: postinstall shellexec skipifsilent unchecked; Check: not IsModifyMode
+Filename: "{#AppRepoUrl}/releases"; Description: "Open GitHub Releases"; Flags: postinstall shellexec skipifsilent unchecked; Check: not IsModifyMode
 
 [UninstallDelete]
+Type: files; Name: "{app}\{#ConfigureExe}"
 Type: dirifempty; Name: "{app}"
 Type: filesandordirs; Name: "{autoprograms}\RustyClicks"
 Type: filesandordirs; Name: "{autoprograms}\RightClick"
 
 [Code]
 var
+  FormatsPage: TInputOptionWizardPage;
+  BehaviorPage: TInputOptionWizardPage;
+  PreviewSizePage: TInputOptionWizardPage;
   ExplorerStoppedForInstall: Boolean;
   ExplorerRestarted: Boolean;
   ExplorerStoppedForUninstall: Boolean;
+  ModifyMode: Boolean;
+
+function IsModifyMode(): Boolean;
+begin
+  Result := ModifyMode;
+end;
 
 function ExplorerRestartedDuringUpgrade(): Boolean;
 begin
   Result := ExplorerRestarted;
 end;
 
+function IsFormatSelected(Index: Integer): Boolean;
+begin
+  Result := FormatsPage.Values[Index];
+end;
+
+function IsOpenOnClickSelected(): Boolean;
+begin
+  Result := BehaviorPage.Values[0];
+end;
+
+function IsPreviewSizeSelected(SizeIndex: Integer): Boolean;
+begin
+  Result := PreviewSizePage.SelectedValueIndex = SizeIndex;
+end;
+
+function HasCmdFlag(const Flag: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), Flag) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function IsExtRegistered(const Ext: String): Boolean;
+begin
+  Result := RegKeyExists(
+    HKEY_CURRENT_USER,
+    'Software\Classes\SystemFileAssociations\' + Ext + '\ShellEx\ContextMenuHandlers\{#AppName}'
+  );
+end;
+
 function InitializeSetup(): Boolean;
 begin
   ExplorerStoppedForInstall := False;
   ExplorerRestarted := False;
+  ModifyMode := HasCmdFlag('/modify');
   Result := True;
+end;
+
+procedure InitializeWizard();
+var
+  HasExisting: Boolean;
+  DWordVal: Cardinal;
+begin
+  FormatsPage := CreateInputOptionPage(
+    wpSelectDir,
+    'Image Formats',
+    'Choose which image formats {#AppName} should preview.',
+    'Select the file types to register in the classic context menu:',
+    False,
+    False
+  );
+  FormatsPage.Add('JPEG images (.jpg, .jpeg)');
+  FormatsPage.Add('PNG images (.png)');
+  FormatsPage.Add('BMP images (.bmp, .dib)');
+  FormatsPage.Add('GIF images (.gif)');
+  FormatsPage.Add('TIFF images (.tif, .tiff)');
+  FormatsPage.Add('ICO icons (.ico)');
+  FormatsPage.Add('JPEG XR images (.jxr, .hdp, .wdp)');
+
+  BehaviorPage := CreateInputOptionPage(
+    FormatsPage.ID,
+    'Behavior',
+    'Choose how the preview popup behaves.',
+    'Configure interaction options:',
+    False,
+    False
+  );
+  BehaviorPage.Add('Open image in default viewer when clicking the preview');
+
+  PreviewSizePage := CreateInputOptionPage(
+    BehaviorPage.ID,
+    'Preview Size',
+    'Choose the maximum thumbnail size.',
+    'Select a preset (scaled automatically for display DPI):',
+    True,
+    False
+  );
+  PreviewSizePage.Add('Small (192 px)');
+  PreviewSizePage.Add('Default (256 px)');
+  PreviewSizePage.Add('Large (384 px)');
+  PreviewSizePage.Add('Extra large (512 px)');
+
+  HasExisting := RegKeyExists(HKEY_CURRENT_USER, 'Software\Classes\CLSID\{#RawClsid}');
+  if HasExisting then
+  begin
+    FormatsPage.Values[0] := IsExtRegistered('.jpg');
+    FormatsPage.Values[1] := IsExtRegistered('.png');
+    FormatsPage.Values[2] := IsExtRegistered('.bmp');
+    FormatsPage.Values[3] := IsExtRegistered('.gif');
+    FormatsPage.Values[4] := IsExtRegistered('.tif');
+    FormatsPage.Values[5] := IsExtRegistered('.ico');
+    FormatsPage.Values[6] := IsExtRegistered('.jxr');
+
+    if RegQueryDWordValue(HKEY_CURRENT_USER, 'Software\{#AppName}', 'OpenOnClick', DWordVal) then
+      BehaviorPage.Values[0] := DWordVal <> 0
+    else
+      BehaviorPage.Values[0] := True;
+
+    if RegQueryDWordValue(HKEY_CURRENT_USER, 'Software\{#AppName}', 'PreviewSize', DWordVal) then
+    begin
+      case DWordVal of
+        192: PreviewSizePage.SelectedValueIndex := 0;
+        256: PreviewSizePage.SelectedValueIndex := 1;
+        384: PreviewSizePage.SelectedValueIndex := 2;
+        512: PreviewSizePage.SelectedValueIndex := 3;
+      else
+        PreviewSizePage.SelectedValueIndex := 1;
+      end;
+    end
+    else
+      PreviewSizePage.SelectedValueIndex := 1;
+  end
+  else
+  begin
+    FormatsPage.Values[0] := True;
+    FormatsPage.Values[1] := True;
+    FormatsPage.Values[2] := True;
+    FormatsPage.Values[3] := True;
+    FormatsPage.Values[4] := True;
+    FormatsPage.Values[5] := True;
+    FormatsPage.Values[6] := True;
+    BehaviorPage.Values[0] := True;
+    PreviewSizePage.SelectedValueIndex := 1;
+  end;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if ModifyMode then
+  begin
+    if (PageID = wpWelcome) or (PageID = wpLicense) or (PageID = wpSelectDir) then
+      Result := True;
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -196,7 +334,7 @@ begin
 
   if FileExists(ExistingDll) then
   begin
-    if not WizardSilent() then
+    if (not WizardSilent()) and (not ModifyMode) then
     begin
       MsgBox(
         'An existing installation of {#AppName} was detected.' + #13#10 + #13#10 +
@@ -217,12 +355,22 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
+  SrcExe: String;
+  DestExe: String;
 begin
-  if (CurStep = ssPostInstall) and ExplorerStoppedForInstall then
+  if CurStep = ssPostInstall then
   begin
-    Exec(ExpandConstant('{win}\explorer.exe'), '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
-    ExplorerStoppedForInstall := False;
-    ExplorerRestarted := True;
+    SrcExe := ExpandConstant('{srcexe}');
+    DestExe := ExpandConstant('{app}\{#ConfigureExe}');
+    if CompareText(SrcExe, DestExe) <> 0 then
+      FileCopy(SrcExe, DestExe, False);
+
+    if ExplorerStoppedForInstall then
+    begin
+      Exec(ExpandConstant('{win}\explorer.exe'), '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
+      ExplorerStoppedForInstall := False;
+      ExplorerRestarted := True;
+    end;
   end;
 end;
 
