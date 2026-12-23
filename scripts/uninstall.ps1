@@ -28,6 +28,12 @@ if (Test-Path $clsidKey) {
     Write-Host "  CLSID $Clsid not present (skipping)"
 }
 
+$configKey = "Registry::HKEY_CURRENT_USER\Software\PikaPikaView"
+if (Test-Path $configKey) {
+    Remove-Item -Path $configKey -Recurse -Force
+    Write-Host "  Removed preferences key HKCU\Software\PikaPikaView" -ForegroundColor Green
+}
+
 Write-Host ""
 Write-Host "Unregistration complete." -ForegroundColor Green
 Write-Host "If Explorer still has rightclick_shell.dll loaded, restart Explorer before deleting the folder."

@@ -82,6 +82,7 @@ FinishedLabelNoIcons=Setup has finished installing [name] on your computer.%n%nH
 [Tasks]
 Name: "ext_jpg"; Description: "JPEG images (.jpg, .jpeg)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
 Name: "ext_png"; Description: "PNG images (.png)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
+Name: "open_on_click"; Description: "Open image in default viewer when clicking the preview"; GroupDescription: "Behavior:"; Flags: checkedonce
 
 [Files]
 Source: "..\target\{#RustTarget}\release\{#DllFile}"; DestDir: "{app}"; Flags: ignoreversion restartreplace
@@ -108,6 +109,10 @@ Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.png\ShellEx\Contex
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpg\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_jpg')
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_jpg')
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.png\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_png')
+
+; Behavior preferences (read dynamically by PikaPikaView)
+Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "OpenOnClick"; ValueData: "1"; Flags: uninsdeletekey; Tasks: open_on_click
+Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "OpenOnClick"; ValueData: "0"; Flags: uninsdeletekey; Check: not WizardIsTaskSelected('open_on_click')
 
 ; Clean up legacy handler names if present from earlier builds
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpg\ShellEx\ContextMenuHandlers\RustyClicks"; Flags: deletekey dontcreatekey

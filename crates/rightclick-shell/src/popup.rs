@@ -43,8 +43,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::PCWSTR;
 use winsafe::{
     COLORREF, DwmAttr, EnumThreadWindows, GetCursorPos, HBITMAP as WsHbitmap, HBRUSH as WsHbrush,
-    HDC as WsHdc, HFONT as WsHfont, HMONITOR as WsHmonitor, HWND as WsHwnd, HwndPlace,
-    POINT as WsPoint, RECT as WsRect, SIZE as WsSize, co,
+    HDC as WsHdc, HFONT as WsHfont, HKEY as WsHkey, HMONITOR as WsHmonitor, HWND as WsHwnd,
+    HwndPlace, POINT as WsPoint, RECT as WsRect, RegistryValue, SIZE as WsSize, co,
 };
 
 use crate::{
@@ -104,11 +104,25 @@ struct WindowState {
     win_w: i32,
     win_h: i32,
     thumb_rect: Option<RECT>,
+    open_on_click: bool,
     opened: bool,
     last_menu_rect: RECT,
     stop: Arc<AtomicBool>,
     generation: u64,
     menu_hwnd: HWND,
+}
+
+/// Reads the user's `OpenOnClick` preference from `HKCU\Software\PikaPikaView`.
+/// Defaults to `true` when the key or value is absent.
+fn is_open_on_click_enabled() -> bool {
+    match WsHkey::CURRENT_USER.RegGetValue(
+        Some(r"Software\PikaPikaView"),
+        Some("OpenOnClick"),
+        co::RRF::RT_REG_DWORD,
+    ) {
+        Ok(RegistryValue::Dword(v)) => v != 0,
+        _ => true,
+    }
 }
 
 #[inline]
@@ -151,7 +165,7 @@ fn point_in_thumb_screen(hwnd: HWND, thumb_rect: Option<RECT>) -> bool {
 }
 
 fn maybe_open_on_lbutton_click(hwnd: HWND, state: &mut WindowState) -> bool {
-    if state.opened {
+    if !state.open_on_click || state.opened {
         return false;
     }
     let lbutton_state = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) };
@@ -561,7 +575,9 @@ unsafe extern "system" fn popup_wnd_proc(
             let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
             if !state_ptr.is_null() {
                 let state = unsafe { &mut *state_ptr };
-                if let Some(r) = state.thumb_rect {
+                if state.open_on_click
+                    && let Some(r) = state.thumb_rect
+                {
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
@@ -577,7 +593,7 @@ unsafe extern "system" fn popup_wnd_proc(
                     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
                 let over_thumb = if !state_ptr.is_null() {
                     let state = unsafe { &*state_ptr };
-                    point_in_thumb_screen(hwnd, state.thumb_rect)
+                    state.open_on_click && point_in_thumb_screen(hwnd, state.thumb_rect)
                 } else {
                     false
                 };
@@ -756,6 +772,7 @@ fn run_popup_thread(
             win_w,
             win_h,
             thumb_rect,
+            open_on_click: is_open_on_click_enabled(),
             opened: false,
             last_menu_rect: menu_rect,
             stop: Arc::clone(&stop),
