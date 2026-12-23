@@ -1,4 +1,4 @@
-﻿; PikaPikaView Inno Setup Installer Script (per-user, no admin required)
+; PikaPikaView Inno Setup Installer Script (per-user, no admin required)
 ;
 ; Requires Inno Setup 6.6+ (for dynamic dark mode support).
 ;
