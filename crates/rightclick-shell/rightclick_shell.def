@@ -1,0 +1,4 @@
+LIBRARY rightclick_shell
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow   PRIVATE

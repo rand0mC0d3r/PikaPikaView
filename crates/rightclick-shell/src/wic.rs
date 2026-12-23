@@ -1,0 +1,189 @@
+//! Windows Imaging Component (WIC) JPEG/PNG thumbnail decoder.
+//!
+//! Keeps decoding bounded, preserves aspect ratio, and outputs premultiplied
+//! `32bppPBGRA` pixels suitable for direct GDI rendering via `AlphaBlend` or
+//! `CreateDIBSection`.
+
+use std::path::Path;
+use std::time::Instant;
+
+use rightclick_core::{ImageFormat, aspect_fit};
+use windows::Win32::Foundation::GENERIC_READ;
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HBITMAP,
+    HGDIOBJ,
+};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
+    GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapInterpolationModeFant,
+    WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows_core::{GUID, PCWSTR};
+
+/// Upper bound on decoded pixel count to protect Explorer from decompression bombs.
+const MAX_SOURCE_PIXELS: u64 = 100_000_000; // 100 MP
+
+/// Decoded thumbnail pixels and metadata.
+pub struct DecodedThumbnail {
+    pub orig_w: u32,
+    pub orig_h: u32,
+    pub thumb_w: u32,
+    pub thumb_h: u32,
+    pub format: ImageFormat,
+    pub bgra: Vec<u8>,
+    pub decode_ms: f64,
+}
+
+fn to_wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn container_to_format(guid: GUID) -> Option<ImageFormat> {
+    if guid == GUID_ContainerFormatJpeg {
+        Some(ImageFormat::Jpeg)
+    } else if guid == GUID_ContainerFormatPng {
+        Some(ImageFormat::Png)
+    } else {
+        None
+    }
+}
+
+/// Decodes a JPEG or PNG file into a premultiplied `32bppPBGRA` thumbnail bounded
+/// by `max_dim × max_dim` physical pixels while preserving aspect ratio.
+pub fn decode_thumbnail(path: &Path, max_dim: u32) -> Result<DecodedThumbnail, String> {
+    let start = Instant::now();
+    if max_dim == 0 {
+        return Err("Invalid target thumbnail dimension".to_string());
+    }
+
+    let wide_path = to_wide_null(&path.to_string_lossy());
+
+    // SAFETY: Standard COM creation of the in-process WIC imaging factory.
+    // Caller runs on a COM-initialized thread (Explorer STA).
+    let factory: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| format!("WIC factory unavailable: {e}"))?;
+
+    // SAFETY: `wide_path` is a valid NUL-terminated UTF-16 path.
+    let decoder = unsafe {
+        factory.CreateDecoderFromFilename(
+            PCWSTR(wide_path.as_ptr()),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnDemand,
+        )
+    }
+    .map_err(|e| format!("Could not open image: {e}"))?;
+
+    // Reject unsupported container formats even if the file extension was renamed.
+    // SAFETY: Valid COM call on initialized decoder.
+    let container_guid = unsafe { decoder.GetContainerFormat() }
+        .map_err(|e| format!("Could not query image format: {e}"))?;
+    let format = container_to_format(container_guid)
+        .ok_or_else(|| "Unsupported image container (only JPEG and PNG)".to_string())?;
+
+    // SAFETY: Reads the primary image frame (index 0).
+    let frame = unsafe { decoder.GetFrame(0) }.map_err(|e| format!("Could not read frame: {e}"))?;
+
+    let (mut orig_w, mut orig_h) = (0u32, 0u32);
+    // SAFETY: Writes source dimensions into stack variables.
+    unsafe { frame.GetSize(&mut orig_w, &mut orig_h) }
+        .map_err(|e| format!("Could not read image size: {e}"))?;
+
+    let pixel_count = (orig_w as u64).saturating_mul(orig_h as u64);
+    if orig_w == 0 || orig_h == 0 || pixel_count > MAX_SOURCE_PIXELS {
+        return Err(format!(
+            "Image dimensions out of bounds ({orig_w}×{orig_h})"
+        ));
+    }
+
+    let (thumb_w, thumb_h) = aspect_fit(orig_w, orig_h, max_dim, max_dim)
+        .ok_or_else(|| "Could not compute thumbnail size".to_string())?;
+
+    // SAFETY: Creates a WIC scaler and initializes it for the bounded target dimensions.
+    let scaler = unsafe { factory.CreateBitmapScaler() }
+        .map_err(|e| format!("Could not create scaler: {e}"))?;
+    unsafe { scaler.Initialize(&frame, thumb_w, thumb_h, WICBitmapInterpolationModeFant) }
+        .map_err(|e| format!("Could not scale image: {e}"))?;
+
+    // SAFETY: Converts scaled pixels into premultiplied 32bpp BGRA for GDI AlphaBlend.
+    let converter = unsafe { factory.CreateFormatConverter() }
+        .map_err(|e| format!("Could not create format converter: {e}"))?;
+    unsafe {
+        converter.Initialize(
+            &scaler,
+            &GUID_WICPixelFormat32bppPBGRA,
+            windows::Win32::Graphics::Imaging::WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            windows::Win32::Graphics::Imaging::WICBitmapPaletteTypeCustom,
+        )
+    }
+    .map_err(|e| format!("Could not convert pixel format: {e}"))?;
+
+    let stride = thumb_w.checked_mul(4).ok_or("Stride overflow")?;
+    let buffer_len = (stride as usize)
+        .checked_mul(thumb_h as usize)
+        .ok_or("Buffer size overflow")?;
+    let mut bgra = vec![0u8; buffer_len];
+
+    // SAFETY: `bgra` has exact capacity `stride * thumb_h`.
+    unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut bgra) }
+        .map_err(|e| format!("Could not copy pixels: {e}"))?;
+
+    let decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+    Ok(DecodedThumbnail {
+        orig_w,
+        orig_h,
+        thumb_w,
+        thumb_h,
+        format,
+        bgra,
+        decode_ms,
+    })
+}
+
+/// Converts premultiplied `32bppPBGRA` pixel data into a top-down GDI `HBITMAP`.
+pub fn bgra_to_hbitmap(width: u32, height: u32, bgra: &[u8]) -> Option<HBITMAP> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if width == 0 || height == 0 || bgra.len() < expected {
+        return None;
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32), // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `bmi` is initialized and `bits_ptr` receives the allocated DIB buffer.
+    let hbitmap =
+        unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0).ok()? };
+    if hbitmap.0.is_null() || bits_ptr.is_null() {
+        if !hbitmap.0.is_null() {
+            // SAFETY: Releases the incomplete handle before returning.
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+            }
+        }
+        return None;
+    }
+
+    // SAFETY: `CreateDIBSection` allocated `expected` writable bytes and `bgra.len() >= expected`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits_ptr as *mut u8, expected);
+    }
+
+    Some(hbitmap)
+}

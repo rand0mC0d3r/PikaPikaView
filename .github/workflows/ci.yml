@@ -1,0 +1,110 @@
+name: Build & Installers
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check-and-test:
+    name: Format, Clippy, and Test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-pc-windows-msvc, x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+  installer:
+    name: Build Installer (${{ matrix.arch }})
+    needs: check-and-test
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Read workspace version
+        id: meta
+        shell: pwsh
+        run: |
+          $toml = Get-Content Cargo.toml -Raw
+          if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            "version=$($matches[1])" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            throw "Could not read workspace version from Cargo.toml"
+          }
+
+      - name: Build release binaries (${{ matrix.arch }})
+        run: cargo build --workspace --release --target ${{ matrix.target }}
+
+      - name: Ensure Inno Setup is installed
+        id: inno
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe not found after installation"
+          }
+          "iscc=$iscc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build Inno Setup installer (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          & "${{ steps.inno.outputs.iscc }}" `
+            "/DAppVersion=${{ steps.meta.outputs.version }}" `
+            "/DArch=${{ matrix.arch }}" `
+            "installer\pikapikaview.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify installer artifact
+        shell: pwsh
+        run: |
+          $exe = "dist\PikaPikaView-${{ steps.meta.outputs.version }}-setup-${{ matrix.arch }}.exe"
+          if (-not (Test-Path $exe)) { throw "Expected installer not found: $exe" }
+          Get-Item $exe | Format-List Name, Length
+          Get-FileHash $exe -Algorithm SHA256 | Format-List
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PikaPikaView-${{ steps.meta.outputs.version }}-setup-${{ matrix.arch }}
+          path: dist/PikaPikaView-${{ steps.meta.outputs.version }}-setup-${{ matrix.arch }}.exe
+          if-no-files-found: error

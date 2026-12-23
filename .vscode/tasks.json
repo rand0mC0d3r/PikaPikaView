@@ -1,0 +1,62 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Cargo check",
+            "type": "shell",
+            "command": "cargo check --workspace",
+            "group": "build",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "Cargo build",
+            "type": "shell",
+            "command": "cargo build --workspace",
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "Cargo test",
+            "type": "shell",
+            "command": "cargo test --workspace",
+            "group": "test",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "Cargo clippy",
+            "type": "shell",
+            "command": "cargo clippy --workspace --all-targets -- -D warnings",
+            "group": "test",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "Build ARM64",
+            "type": "shell",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 -Arch arm64",
+            "group": "build",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "Build x64",
+            "type": "shell",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 -Arch x64",
+            "group": "build",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "Install extension",
+            "type": "shell",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1",
+            "problemMatcher": []
+        },
+        {
+            "label": "Uninstall extension",
+            "type": "shell",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1",
+            "problemMatcher": []
+        }
+    ]
+}

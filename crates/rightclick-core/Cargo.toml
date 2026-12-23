@@ -1,0 +1,11 @@
+[package]
+name = "rightclick-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Core image metadata, format detection, and layout logic for PikaPikaView"
+
+[lib]
+name = "rightclick_core"
+path = "src/lib.rs"

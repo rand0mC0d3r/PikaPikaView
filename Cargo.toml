@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rightclick-core",
+    "crates/rightclick-shell",
+    "crates/rightclick-test",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+rightclick-core = { path = "crates/rightclick-core" }
+windows = { version = "0.101" }
+windows-core = { version = "0.101" }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
