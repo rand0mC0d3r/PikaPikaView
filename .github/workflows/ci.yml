@@ -12,7 +12,7 @@ jobs:
     name: Format, Clippy, and Test
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -43,7 +43,7 @@ jobs:
           - arch: x64
             target: x86_64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -150,14 +150,14 @@ jobs:
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
 
       - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: PikaPikaView-${{ steps.meta.outputs.version }}-setup-${{ matrix.arch }}
           path: dist/PikaPikaView-${{ steps.meta.outputs.version }}-setup-${{ matrix.arch }}.exe
           if-no-files-found: error
 
       - name: Upload release metadata
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-meta-${{ matrix.arch }}
           path: dist/meta-${{ matrix.arch }}.json
@@ -173,14 +173,14 @@ jobs:
       contents: write
     steps:
       - name: Download installer artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: PikaPikaView-*-setup-*
           path: release-assets
           merge-multiple: true
 
       - name: Download release metadata
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: release-meta-*
           path: release-meta

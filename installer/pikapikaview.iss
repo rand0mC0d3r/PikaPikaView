@@ -363,7 +363,7 @@ begin
     SrcExe := ExpandConstant('{srcexe}');
     DestExe := ExpandConstant('{app}\{#ConfigureExe}');
     if CompareText(SrcExe, DestExe) <> 0 then
-      FileCopy(SrcExe, DestExe, False);
+      CopyFile(SrcExe, DestExe, False);
 
     if ExplorerStoppedForInstall then
     begin
