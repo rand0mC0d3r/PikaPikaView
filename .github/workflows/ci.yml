@@ -53,16 +53,29 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Read workspace version
+      - name: Determine release version
         id: meta
         shell: pwsh
         run: |
           $toml = Get-Content Cargo.toml -Raw
-          if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') {
-            "version=$($matches[1])" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          } else {
+          if ($toml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
             throw "Could not read workspace version from Cargo.toml"
           }
+          $baseVersion = $matches[1]
+          $isTag = "${{ github.ref }}".StartsWith("refs/tags/v")
+          if ($isTag) {
+            $version = $baseVersion
+          } elseif ("${{ github.event_name }}" -eq "push") {
+            if ($baseVersion -match '^(\d+)\.(\d+)\.') {
+              $version = "$($matches[1]).$($matches[2]).${{ github.run_number }}"
+            } else {
+              $version = "$baseVersion.${{ github.run_number }}"
+            }
+          } else {
+            $version = $baseVersion
+          }
+          Write-Host "Using version: $version (base: $baseVersion, event: ${{ github.event_name }}, ref: ${{ github.ref }})"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Build release binaries (${{ matrix.arch }})
         run: cargo build --workspace --release --target ${{ matrix.target }}
@@ -154,7 +167,7 @@ jobs:
   release:
     name: Create GitHub Release
     needs: installer
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -220,17 +233,30 @@ jobs:
           with open("release-notes.md", "w", encoding="utf-8") as f:
               f.write(notes)
 
+          version = entries[0]["version"]
+          tag = os.environ["REF_NAME"] if os.environ["REF"].startswith("refs/tags/v") else f"v{version}"
+          github_output = os.environ.get("GITHUB_OUTPUT")
+          if github_output:
+              with open(github_output, "a", encoding="utf-8") as f:
+                  f.write(f"tag={tag}\n")
+
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
           if summary_path:
               with open(summary_path, "a", encoding="utf-8") as f:
                   f.write(notes)
           EOF
+        id: release_meta
+        env:
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.release_meta.outputs.tag }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -242,9 +268,13 @@ jobs:
             if [[ "$TAG" == *-* ]]; then
               extra_args+=(--prerelease)
             fi
+            if [[ "$REF" == refs/tags/v* ]]; then
+              extra_args+=(--verify-tag)
+            else
+              extra_args+=(--target "$SHA")
+            fi
             gh release create "$TAG" release-assets/* \
               --title "PikaPikaView $TAG" \
               --notes-file release-notes.md \
-              --verify-tag \
               "${extra_args[@]}"
           fi
