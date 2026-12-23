@@ -47,7 +47,10 @@ WizardStyle=modern
 Uninstallable=yes
 CreateUninstallRegKey=yes
 UninstallDisplayName={#AppName} ({#Arch})
-UninstallDisplayIcon={app}\{#DllFile}
+UninstallDisplayIcon={app}\pikapikaview.ico
+SetupIconFile=pikapikaview.ico
+WizardImageFile=wizard-banner.bmp,wizard-banner-200.bmp
+WizardSmallImageFile=wizard-small.bmp,wizard-small-200.bmp
 LicenseFile=..\LICENSE
 CloseApplications=no
 RestartApplications=no
@@ -57,6 +60,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
 Source: "..\target\{#RustTarget}\release\{#DllFile}"; DestDir: "{app}"; Flags: ignoreversion restartreplace
+Source: "pikapikaview.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
