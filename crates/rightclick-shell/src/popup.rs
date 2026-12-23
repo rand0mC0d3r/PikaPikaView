@@ -23,7 +23,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
 use std::time::Duration;
 
-use rightclick_core::{ImageFormat, MAX_PREVIEW_DIM, ResourceLimits, format_file_size};
+use rightclick_core::{
+    ImageFormat, MAX_PREVIEW_DIM, ResourceLimits, ViewportRect, format_file_size,
+    resample_pbgra_viewport,
+};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -33,10 +36,9 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
     DEFAULT_QUALITY, DT_CENTER, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC,
     DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, FillRect,
-    GetMonitorInfoW, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    GetMonitorInfoW, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    SRCCOPY, SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt,
-    TRANSPARENT,
+    SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -455,9 +457,140 @@ impl Drop for PaintResources {
     }
 }
 
+/// Cached viewport-sized DIB holding the high-quality resampled crop for the current zoom/pan.
+struct ViewportCache {
+    hbitmap: HBITMAP,
+    bits: *mut u8,
+    w: i32,
+    h: i32,
+    src_bmp_w: i32,
+    src_bmp_h: i32,
+    src_x_bits: u64,
+    src_y_bits: u64,
+    src_w_bits: u64,
+    src_h_bits: u64,
+}
+
+impl Default for ViewportCache {
+    fn default() -> Self {
+        Self {
+            hbitmap: HBITMAP::default(),
+            bits: ptr::null_mut(),
+            w: 0,
+            h: 0,
+            src_bmp_w: 0,
+            src_bmp_h: 0,
+            src_x_bits: 0,
+            src_y_bits: 0,
+            src_w_bits: 0,
+            src_h_bits: 0,
+        }
+    }
+}
+
+impl ViewportCache {
+    fn invalidate(&mut self) {
+        self.src_bmp_w = 0;
+    }
+
+    fn ensure_resampled(
+        &mut self,
+        src_bits: *const u8,
+        src_w: i32,
+        src_h: i32,
+        crop: ViewportRect,
+        dst_w: i32,
+        dst_h: i32,
+    ) -> Option<HBITMAP> {
+        if src_bits.is_null() || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 {
+            return None;
+        }
+        let sx_b = crop.x.to_bits();
+        let sy_b = crop.y.to_bits();
+        let sw_b = crop.w.to_bits();
+        let sh_b = crop.h.to_bits();
+
+        if !self.hbitmap.0.is_null()
+            && self.w == dst_w
+            && self.h == dst_h
+            && self.src_bmp_w == src_w
+            && self.src_bmp_h == src_h
+            && self.src_x_bits == sx_b
+            && self.src_y_bits == sy_b
+            && self.src_w_bits == sw_b
+            && self.src_h_bits == sh_b
+        {
+            return Some(self.hbitmap);
+        }
+
+        if self.hbitmap.0.is_null() || self.w != dst_w || self.h != dst_h {
+            if !self.hbitmap.0.is_null() {
+                // SAFETY: Releases the previous viewport cache DIB owned by this popup.
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(self.hbitmap.0));
+                }
+                self.hbitmap = HBITMAP::default();
+                self.bits = ptr::null_mut();
+                self.w = 0;
+                self.h = 0;
+            }
+            let (bmp, bits) = wic::create_dib_section(dst_w as u32, dst_h as u32)?;
+            self.hbitmap = bmp;
+            self.bits = bits;
+            self.w = dst_w;
+            self.h = dst_h;
+        }
+
+        let src_len = (src_w as usize)
+            .checked_mul(src_h as usize)?
+            .checked_mul(4)?;
+        let dst_len = (dst_w as usize)
+            .checked_mul(dst_h as usize)?
+            .checked_mul(4)?;
+
+        // SAFETY: `src_bits` backs the live `bmp_w × bmp_h` DIBSection and `self.bits`
+        // backs the live `dst_w × dst_h` DIBSection. Both remain valid on this UI thread.
+        let src_slice = unsafe { std::slice::from_raw_parts(src_bits, src_len) };
+        let dst_slice = unsafe { std::slice::from_raw_parts_mut(self.bits, dst_len) };
+
+        if !resample_pbgra_viewport(
+            src_slice,
+            (src_w as usize, src_h as usize),
+            crop,
+            dst_slice,
+            (dst_w as usize, dst_h as usize),
+        ) {
+            return None;
+        }
+
+        self.src_bmp_w = src_w;
+        self.src_bmp_h = src_h;
+        self.src_x_bits = sx_b;
+        self.src_y_bits = sy_b;
+        self.src_w_bits = sw_b;
+        self.src_h_bits = sh_b;
+        Some(self.hbitmap)
+    }
+}
+
+impl Drop for ViewportCache {
+    fn drop(&mut self) {
+        if !self.hbitmap.0.is_null() {
+            // SAFETY: `hbitmap` was created by `wic::create_dib_section`.
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.hbitmap.0));
+            }
+            self.hbitmap.0 = ptr::null_mut();
+            self.bits = ptr::null_mut();
+        }
+    }
+}
+
 enum PopupContent {
     Ready {
         hbitmap: HBITMAP,
+        dib_bits: *mut u8,
+        viewport_cache: ViewportCache,
         orig_w: u32,
         orig_h: u32,
         bmp_w: i32,
@@ -475,14 +608,17 @@ enum PopupContent {
 
 impl Drop for PopupContent {
     fn drop(&mut self) {
-        if let Self::Ready { hbitmap, .. } = self
+        if let Self::Ready {
+            hbitmap, dib_bits, ..
+        } = self
             && !hbitmap.0.is_null()
         {
-            // SAFETY: `hbitmap` was created by `wic::bgra_to_hbitmap`.
+            // SAFETY: `hbitmap` was created by `wic::bgra_to_dib`.
             unsafe {
                 let _ = DeleteObject(HGDIOBJ(hbitmap.0));
             }
             hbitmap.0 = ptr::null_mut();
+            *dib_bits = ptr::null_mut();
         }
     }
 }
@@ -903,9 +1039,10 @@ fn apply_zoom(hwnd: HWND, state: &mut WindowState, wheel_delta: i32) {
         wic::decode_thumbnail(&state.path, target_max)
             .ok()
             .and_then(|thumb| {
-                let bmp = wic::bgra_to_hbitmap(thumb.thumb_w, thumb.thumb_h, &thumb.bgra)?;
+                let (bmp, bits) = wic::bgra_to_dib(thumb.thumb_w, thumb.thumb_h, &thumb.bgra)?;
                 Some((
                     bmp,
+                    bits,
                     thumb.thumb_w as i32,
                     thumb.thumb_h as i32,
                     thumb.decode_ms,
@@ -917,6 +1054,8 @@ fn apply_zoom(hwnd: HWND, state: &mut WindowState, wheel_delta: i32) {
 
     if let PopupContent::Ready {
         hbitmap,
+        dib_bits,
+        viewport_cache,
         bmp_w,
         bmp_h,
         thumb_w,
@@ -925,7 +1064,7 @@ fn apply_zoom(hwnd: HWND, state: &mut WindowState, wheel_delta: i32) {
         ..
     } = &mut state.content
     {
-        if let Some((new_bmp, new_bw, new_bh, new_ms)) = redecoded {
+        if let Some((new_bmp, new_bits, new_bw, new_bh, new_ms)) = redecoded {
             if !hbitmap.0.is_null() {
                 // SAFETY: Replaces the old DIB owned by this popup.
                 unsafe {
@@ -933,9 +1072,11 @@ fn apply_zoom(hwnd: HWND, state: &mut WindowState, wheel_delta: i32) {
                 }
             }
             *hbitmap = new_bmp;
+            *dib_bits = new_bits;
             *bmp_w = new_bw;
             *bmp_h = new_bh;
             *decode_ms = new_ms;
+            viewport_cache.invalidate();
         }
         *thumb_w = new_scaled_w;
         *thumb_h = new_scaled_h;
@@ -1224,9 +1365,9 @@ unsafe extern "system" fn popup_wnd_proc(
                 return LRESULT(0);
             }
 
-            let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
+            let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
             if !state_ptr.is_null() {
-                let state = unsafe { &*state_ptr };
+                let state = unsafe { &mut *state_ptr };
                 let paint = &state.paint;
                 let mut client = RECT::default();
                 let _ = unsafe { GetClientRect(hwnd, &mut client) };
@@ -1274,9 +1415,11 @@ unsafe extern "system" fn popup_wnd_proc(
                 }
 
                 let pad = scale_for_dpi(PADDING_LOGICAL, state.dpi);
-                match &state.content {
+                match &mut state.content {
                     PopupContent::Ready {
                         hbitmap,
+                        dib_bits,
+                        viewport_cache,
                         orig_w,
                         orig_h,
                         bmp_w,
@@ -1304,26 +1447,48 @@ unsafe extern "system" fn popup_wnd_proc(
                             right: thumb_x + view_w + 1,
                             bottom: thumb_y + view_h + 1,
                         };
-                        let scaled_w = (*thumb_w).max(1);
-                        let scaled_h = (*thumb_h).max(1);
-                        let src_x = ((state.scroll_x as f64 * *bmp_w as f64) / scaled_w as f64)
-                            .round()
-                            .clamp(0.0, (*bmp_w - 1).max(0) as f64)
-                            as i32;
-                        let src_y = ((state.scroll_y as f64 * *bmp_h as f64) / scaled_h as f64)
-                            .round()
-                            .clamp(0.0, (*bmp_h - 1).max(0) as f64)
-                            as i32;
-                        let src_w = ((view_w as f64 * *bmp_w as f64) / scaled_w as f64)
-                            .round()
-                            .max(1.0)
-                            .min((*bmp_w - src_x).max(1) as f64)
-                            as i32;
-                        let src_h = ((view_h as f64 * *bmp_h as f64) / scaled_h as f64)
-                            .round()
-                            .max(1.0)
-                            .min((*bmp_h - src_y).max(1) as f64)
-                            as i32;
+                        let scaled_w = (*thumb_w).max(1) as f64;
+                        let scaled_h = (*thumb_h).max(1) as f64;
+                        let src_x_f = (state.scroll_x as f64 * *bmp_w as f64) / scaled_w;
+                        let src_y_f = (state.scroll_y as f64 * *bmp_h as f64) / scaled_h;
+                        let src_w_f = (view_w as f64 * *bmp_w as f64) / scaled_w;
+                        let src_h_f = (view_h as f64 * *bmp_h as f64) / scaled_h;
+
+                        // Use the zero-cost 1:1 blit when the viewport maps exactly onto integer
+                        // source pixels; otherwise resample in floating-point with Catmull-Rom /
+                        // Lanczos-3 so every format (including alpha PNGs) stays crisp and smooth.
+                        let exact_1to1 = (src_w_f - view_w as f64).abs() < 1e-3
+                            && (src_h_f - view_h as f64).abs() < 1e-3
+                            && (src_x_f - src_x_f.round()).abs() < 1e-3
+                            && (src_y_f - src_y_f.round()).abs() < 1e-3;
+
+                        let (blit_bmp, blit_x, blit_y) = if exact_1to1 {
+                            (
+                                *hbitmap,
+                                (src_x_f.round() as i32).clamp(0, (*bmp_w - 1).max(0)),
+                                (src_y_f.round() as i32).clamp(0, (*bmp_h - 1).max(0)),
+                            )
+                        } else if let Some(resampled) = viewport_cache.ensure_resampled(
+                            *dib_bits as *const u8,
+                            *bmp_w,
+                            *bmp_h,
+                            ViewportRect {
+                                x: src_x_f,
+                                y: src_y_f,
+                                w: src_w_f,
+                                h: src_h_f,
+                            },
+                            view_w,
+                            view_h,
+                        ) {
+                            (resampled, 0, 0)
+                        } else {
+                            (
+                                *hbitmap,
+                                (src_x_f.round() as i32).clamp(0, (*bmp_w - 1).max(0)),
+                                (src_y_f.round() as i32).clamp(0, (*bmp_h - 1).max(0)),
+                            )
+                        };
 
                         unsafe {
                             if !paint.border_brush.0.is_null() {
@@ -1332,7 +1497,7 @@ unsafe extern "system" fn popup_wnd_proc(
 
                             let mem_dc = CreateCompatibleDC(Some(hdc));
                             if !mem_dc.0.is_null() {
-                                let prev_bmp = SelectObject(mem_dc, HGDIOBJ(hbitmap.0));
+                                let prev_bmp = SelectObject(mem_dc, HGDIOBJ(blit_bmp.0));
                                 if format.may_have_alpha() {
                                     let blend = BLENDFUNCTION {
                                         BlendOp: AC_SRC_OVER as u8,
@@ -1341,10 +1506,10 @@ unsafe extern "system" fn popup_wnd_proc(
                                         AlphaFormat: AC_SRC_ALPHA as u8,
                                     };
                                     let _ = AlphaBlend(
-                                        hdc, thumb_x, thumb_y, view_w, view_h, mem_dc, src_x,
-                                        src_y, src_w, src_h, blend,
+                                        hdc, thumb_x, thumb_y, view_w, view_h, mem_dc, blit_x,
+                                        blit_y, view_w, view_h, blend,
                                     );
-                                } else if src_w == view_w && src_h == view_h {
+                                } else {
                                     let _ = BitBlt(
                                         hdc,
                                         thumb_x,
@@ -1352,24 +1517,8 @@ unsafe extern "system" fn popup_wnd_proc(
                                         view_w,
                                         view_h,
                                         Some(mem_dc),
-                                        src_x,
-                                        src_y,
-                                        SRCCOPY,
-                                    );
-                                } else {
-                                    let _ = SetStretchBltMode(hdc, HALFTONE);
-                                    let _ = SetBrushOrgEx(hdc, 0, 0, None);
-                                    let _ = StretchBlt(
-                                        hdc,
-                                        thumb_x,
-                                        thumb_y,
-                                        view_w,
-                                        view_h,
-                                        Some(mem_dc),
-                                        src_x,
-                                        src_y,
-                                        src_w,
-                                        src_h,
+                                        blit_x,
+                                        blit_y,
                                         SRCCOPY,
                                     );
                                 }
@@ -1559,9 +1708,11 @@ fn load_content(path: &PathBuf, dpi: u32, max_dim_logical: u32) -> PopupContent 
 
     let max_px = scale_for_dpi(max_dim_logical as i32, dpi).max(1) as u32;
     match wic::decode_thumbnail(path, max_px) {
-        Ok(thumb) => match wic::bgra_to_hbitmap(thumb.thumb_w, thumb.thumb_h, &thumb.bgra) {
-            Some(hbitmap) => PopupContent::Ready {
+        Ok(thumb) => match wic::bgra_to_dib(thumb.thumb_w, thumb.thumb_h, &thumb.bgra) {
+            Some((hbitmap, dib_bits)) => PopupContent::Ready {
                 hbitmap,
+                dib_bits,
+                viewport_cache: ViewportCache::default(),
                 orig_w: thumb.orig_w,
                 orig_h: thumb.orig_h,
                 bmp_w: thumb.thumb_w as i32,

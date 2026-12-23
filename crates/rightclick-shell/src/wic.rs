@@ -18,7 +18,8 @@ use windows::Win32::Graphics::Imaging::{
     GUID_ContainerFormatIco, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
     GUID_ContainerFormatTiff, GUID_ContainerFormatWmp, GUID_WICPixelFormat32bppPBGRA,
     IWICBitmapFrameDecode, IWICImagingFactory, WICBitmapDitherTypeNone,
-    WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    WICBitmapInterpolationModeFant, WICBitmapInterpolationModeHighQualityCubic,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows_core::{GUID, PCWSTR};
@@ -133,18 +134,21 @@ pub fn decode_thumbnail(path: &Path, max_dim: u32) -> Result<DecodedThumbnail, S
     let (thumb_w, thumb_h) = aspect_fit(primary.orig_w, primary.orig_h, max_dim, max_dim)
         .ok_or_else(|| "Could not compute thumbnail size".to_string())?;
 
+    // Use Fant area-averaging for aggressive downscales (fast, zero aliasing) and
+    // HighQualityCubic for moderate downscales / zoom re-decodes (sharp, accurate).
+    let interp = if thumb_w.saturating_mul(2) >= primary.orig_w
+        || thumb_h.saturating_mul(2) >= primary.orig_h
+    {
+        WICBitmapInterpolationModeHighQualityCubic
+    } else {
+        WICBitmapInterpolationModeFant
+    };
+
     // SAFETY: Creates a WIC scaler and initializes it for the bounded target dimensions.
     let scaler = unsafe { primary.factory.CreateBitmapScaler() }
         .map_err(|e| format!("Could not create scaler: {e}"))?;
-    unsafe {
-        scaler.Initialize(
-            &primary.frame,
-            thumb_w,
-            thumb_h,
-            WICBitmapInterpolationModeFant,
-        )
-    }
-    .map_err(|e| format!("Could not scale image: {e}"))?;
+    unsafe { scaler.Initialize(&primary.frame, thumb_w, thumb_h, interp) }
+        .map_err(|e| format!("Could not scale image: {e}"))?;
 
     // SAFETY: Converts scaled pixels into premultiplied 32bpp BGRA for GDI rendering.
     let converter = unsafe { primary.factory.CreateFormatConverter() }
@@ -183,12 +187,11 @@ pub fn decode_thumbnail(path: &Path, max_dim: u32) -> Result<DecodedThumbnail, S
     })
 }
 
-/// Converts premultiplied `32bppPBGRA` pixel data into a top-down GDI `HBITMAP`.
-pub fn bgra_to_hbitmap(width: u32, height: u32, bgra: &[u8]) -> Option<HBITMAP> {
-    let expected = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(4)?;
-    if width == 0 || height == 0 || bgra.len() < expected {
+/// Allocates an uninitialized top-down `32bppPBGRA` GDI DIB section and returns
+/// its handle alongside a direct pointer to the backing pixel memory.
+pub fn create_dib_section(width: u32, height: u32) -> Option<(HBITMAP, *mut u8)> {
+    let _ = width.checked_mul(height)?.checked_mul(4)?;
+    if width == 0 || height == 0 {
         return None;
     }
 
@@ -219,10 +222,29 @@ pub fn bgra_to_hbitmap(width: u32, height: u32, bgra: &[u8]) -> Option<HBITMAP> 
         return None;
     }
 
-    // SAFETY: `CreateDIBSection` allocated `expected` writable bytes and `bgra.len() >= expected`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits_ptr as *mut u8, expected);
+    Some((hbitmap, bits_ptr as *mut u8))
+}
+
+/// Converts premultiplied `32bppPBGRA` pixel data into a top-down GDI DIB section
+/// and returns both the `HBITMAP` handle and its writable backing pixel pointer.
+pub fn bgra_to_dib(width: u32, height: u32, bgra: &[u8]) -> Option<(HBITMAP, *mut u8)> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if bgra.len() < expected {
+        return None;
     }
 
-    Some(hbitmap)
+    let (hbitmap, bits_ptr) = create_dib_section(width, height)?;
+    // SAFETY: `CreateDIBSection` allocated `expected` writable bytes and `bgra.len() >= expected`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits_ptr, expected);
+    }
+
+    Some((hbitmap, bits_ptr))
+}
+
+/// Converts premultiplied `32bppPBGRA` pixel data into a top-down GDI `HBITMAP`.
+pub fn bgra_to_hbitmap(width: u32, height: u32, bgra: &[u8]) -> Option<HBITMAP> {
+    bgra_to_dib(width, height, bgra).map(|(hbitmap, _)| hbitmap)
 }

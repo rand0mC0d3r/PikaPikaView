@@ -242,6 +242,228 @@ pub fn format_file_size(bytes: u64) -> String {
     }
 }
 
+/// Catmull-Rom (Keys bicubic, B=0, C=0.5) reconstruction kernel with support `[-2, 2]`.
+#[inline]
+fn catmull_rom(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 1.0 {
+        (1.5 * ax - 2.5) * ax * ax + 1.0
+    } else if ax < 2.0 {
+        ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0
+    } else {
+        0.0
+    }
+}
+
+/// Lanczos-3 kernel with support `[-3, 3]`, used with widened support for anti-aliased downscales.
+#[inline]
+fn lanczos3(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 1e-8 {
+        1.0
+    } else if ax < 3.0 {
+        let px = std::f64::consts::PI * ax;
+        let px3 = px / 3.0;
+        (px.sin() / px) * (px3.sin() / px3)
+    } else {
+        0.0
+    }
+}
+
+struct AxisTaps {
+    /// Flattened `(start_index, tap_count)` entry for each output coordinate.
+    ranges: Vec<(usize, usize)>,
+    /// Flattened normalized weights matching `ranges`.
+    weights: Vec<f32>,
+    min_src: usize,
+    max_src: usize,
+}
+
+fn build_axis_taps(src_len: usize, src_origin: f64, src_crop: f64, dst_len: usize) -> AxisTaps {
+    let scale = dst_len as f64 / src_crop.max(1e-9);
+    let downscale = scale < 0.999;
+    let kernel_scale = if downscale { scale } else { 1.0 };
+    let support = if downscale {
+        (3.0 / scale).min(src_len as f64)
+    } else {
+        2.0
+    };
+
+    let approx_taps = (support * 2.0).ceil() as usize + 2;
+    let mut ranges = Vec::with_capacity(dst_len);
+    let mut weights = Vec::with_capacity(dst_len.saturating_mul(approx_taps));
+    let mut min_src = src_len.saturating_sub(1);
+    let mut max_src = 0usize;
+
+    let max_idx = (src_len - 1) as isize;
+    for i in 0..dst_len {
+        let center = src_origin + ((i as f64 + 0.5) / dst_len as f64) * src_crop - 0.5;
+        let left = (center - support).ceil() as isize;
+        let right = (center + support).floor() as isize;
+        let start = left.clamp(0, max_idx) as usize;
+        let end = right.clamp(0, max_idx) as usize;
+
+        let weight_start = weights.len();
+        let mut sum = 0.0f64;
+
+        // Accumulate clamped border taps directly onto boundary pixels so weights stay exact.
+        let mut tap_weights = vec![0.0f64; (end - start) + 1];
+
+        for k in left..=right {
+            let d = (k as f64 - center) * kernel_scale;
+            let w = if downscale {
+                lanczos3(d)
+            } else {
+                catmull_rom(d)
+            };
+            if w != 0.0 {
+                let idx = k.clamp(0, max_idx) as usize;
+                tap_weights[idx - start] += w;
+                sum += w;
+            }
+        }
+
+        if sum.abs() < 1e-12 {
+            let nearest = center.round().clamp(0.0, max_idx as f64) as usize;
+            let w_offset = weights.len();
+            weights.push(1.0);
+            ranges.push((nearest, 1));
+            min_src = min_src.min(nearest);
+            max_src = max_src.max(nearest);
+            let _ = w_offset;
+        } else {
+            let inv_sum = 1.0 / sum;
+            for w in tap_weights {
+                weights.push((w * inv_sum) as f32);
+            }
+            let count = weights.len() - weight_start;
+            ranges.push((start, count));
+            min_src = min_src.min(start);
+            max_src = max_src.max(start + count - 1);
+        }
+    }
+
+    AxisTaps {
+        ranges,
+        weights,
+        min_src,
+        max_src,
+    }
+}
+
+/// Floating-point source sub-rectangle in pixel coordinates for viewport resampling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewportRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// Resamples a floating-point sub-rectangle of a top-down premultiplied `32bppPBGRA`
+/// image into `dst` (`dst_w × dst_h`) using separable high-quality filtering:
+/// - **Catmull-Rom (Keys bicubic)** when upscaling or at 1:1 (sharp, accurate, minimal ringing).
+/// - **Widened Lanczos-3** when downscaling (proper anti-aliasing without moiré).
+///
+/// Both `src` and `dst` must contain at least `w * h * 4` bytes.
+/// Preserves the premultiplied alpha invariant (`B, G, R <= A <= 255`).
+pub fn resample_pbgra_viewport(
+    src: &[u8],
+    src_size: (usize, usize),
+    crop: ViewportRect,
+    dst: &mut [u8],
+    dst_size: (usize, usize),
+) -> bool {
+    let (src_w, src_h) = src_size;
+    let (dst_w, dst_h) = dst_size;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return false;
+    }
+    let Some(src_bytes) = src_w.checked_mul(src_h).and_then(|n| n.checked_mul(4)) else {
+        return false;
+    };
+    let Some(dst_bytes) = dst_w.checked_mul(dst_h).and_then(|n| n.checked_mul(4)) else {
+        return false;
+    };
+    if src.len() < src_bytes || dst.len() < dst_bytes {
+        return false;
+    }
+    if crop.w <= 0.0 || crop.h <= 0.0 {
+        return false;
+    }
+
+    let x_taps = build_axis_taps(src_w, crop.x, crop.w, dst_w);
+    let y_taps = build_axis_taps(src_h, crop.y, crop.h, dst_h);
+
+    let row_start = y_taps.min_src;
+    let row_count = y_taps.max_src - row_start + 1;
+    let Some(horiz_len) = row_count.checked_mul(dst_w) else {
+        return false;
+    };
+
+    // Pass 1: horizontal filter in full f32 precision over only the visible source rows.
+    let mut horiz = vec![[0.0f32; 4]; horiz_len];
+    let src_stride = src_w * 4;
+
+    for r in 0..row_count {
+        let sy = row_start + r;
+        let src_row = &src[sy * src_stride..(sy + 1) * src_stride];
+        let out_row = &mut horiz[r * dst_w..(r + 1) * dst_w];
+
+        let mut w_off = 0usize;
+        for (dx, &(start, count)) in x_taps.ranges.iter().enumerate() {
+            let mut b = 0.0f32;
+            let mut g = 0.0f32;
+            let mut red = 0.0f32;
+            let mut a = 0.0f32;
+            let ws = &x_taps.weights[w_off..w_off + count];
+            w_off += count;
+
+            let mut p = start * 4;
+            for &w in ws {
+                b += src_row[p] as f32 * w;
+                g += src_row[p + 1] as f32 * w;
+                red += src_row[p + 2] as f32 * w;
+                a += src_row[p + 3] as f32 * w;
+                p += 4;
+            }
+            out_row[dx] = [b, g, red, a];
+        }
+    }
+
+    // Pass 2: vertical filter in f32 precision with premultiplied alpha clamping.
+    let mut w_off = 0usize;
+    let dst_stride = dst_w * 4;
+    for (dy, &(start, count)) in y_taps.ranges.iter().enumerate() {
+        let dst_row = &mut dst[dy * dst_stride..(dy + 1) * dst_stride];
+        let ws = &y_taps.weights[w_off..w_off + count];
+        w_off += count;
+        let base_r = start - row_start;
+
+        for dx in 0..dst_w {
+            let mut b = 0.0f32;
+            let mut g = 0.0f32;
+            let mut red = 0.0f32;
+            let mut a = 0.0f32;
+            for (k, &w) in ws.iter().enumerate() {
+                let px = horiz[(base_r + k) * dst_w + dx];
+                b += px[0] * w;
+                g += px[1] * w;
+                red += px[2] * w;
+                a += px[3] * w;
+            }
+            let a_clamped = a.clamp(0.0, 255.0);
+            let o = dx * 4;
+            dst_row[o] = b.clamp(0.0, a_clamped).round() as u8;
+            dst_row[o + 1] = g.clamp(0.0, a_clamped).round() as u8;
+            dst_row[o + 2] = red.clamp(0.0, a_clamped).round() as u8;
+            dst_row[o + 3] = a_clamped.round() as u8;
+        }
+    }
+
+    true
+}
+
 /// Inspects a file's basic filesystem metadata and leading header bytes.
 pub fn inspect_file(path: &Path, limits: ResourceLimits) -> Result<FileMetadata, CoreError> {
     let meta = fs::metadata(path)?;
@@ -368,5 +590,187 @@ mod tests {
         assert_eq!(meta.detected_format, Some(ImageFormat::Png));
         assert_eq!(meta.file_size, bytes.len() as u64);
         assert_eq!(meta.extension, "png");
+    }
+
+    #[test]
+    fn resample_preserves_solid_color() {
+        let (sw, sh) = (16, 16);
+        let src: Vec<u8> = (0..sw * sh).flat_map(|_| [40u8, 120, 200, 255]).collect();
+        let (dw, dh) = (64, 48);
+        let mut dst = vec![0u8; dw * dh * 4];
+        assert!(resample_pbgra_viewport(
+            &src,
+            (sw, sh),
+            ViewportRect {
+                x: 0.0,
+                y: 0.0,
+                w: sw as f64,
+                h: sh as f64,
+            },
+            &mut dst,
+            (dw, dh),
+        ));
+        for px in dst.chunks_exact(4) {
+            assert_eq!(px, [40, 120, 200, 255]);
+        }
+    }
+
+    #[test]
+    fn resample_identity_matches_source() {
+        let (sw, sh) = (8, 8);
+        let mut src = Vec::with_capacity(sw * sh * 4);
+        for y in 0..sh {
+            for x in 0..sw {
+                src.extend_from_slice(&[(x * 32) as u8, (y * 32) as u8, ((x + y) * 16) as u8, 255]);
+            }
+        }
+        let mut dst = vec![0u8; sw * sh * 4];
+        assert!(resample_pbgra_viewport(
+            &src,
+            (sw, sh),
+            ViewportRect {
+                x: 0.0,
+                y: 0.0,
+                w: sw as f64,
+                h: sh as f64,
+            },
+            &mut dst,
+            (sw, sh),
+        ));
+        assert_eq!(dst, src);
+    }
+
+    #[test]
+    fn resample_upscale_is_smooth_not_blocky() {
+        // Horizontal black-to-white step edge at x=4.
+        let (sw, sh) = (8, 4);
+        let mut src = Vec::with_capacity(sw * sh * 4);
+        for _y in 0..sh {
+            for x in 0..sw {
+                let v = if x < 4 { 0u8 } else { 255u8 };
+                src.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let (dw, dh) = (64, 16);
+        let mut dst = vec![0u8; dw * dh * 4];
+        assert!(resample_pbgra_viewport(
+            &src,
+            (sw, sh),
+            ViewportRect {
+                x: 0.0,
+                y: 0.0,
+                w: sw as f64,
+                h: sh as f64,
+            },
+            &mut dst,
+            (dw, dh),
+        ));
+        let mid_row = &dst[(dh / 2) * dw * 4..(dh / 2 + 1) * dw * 4];
+        let intermediate = mid_row
+            .chunks_exact(4)
+            .filter(|px| px[0] > 10 && px[0] < 245)
+            .count();
+        assert!(
+            intermediate >= 4,
+            "expected smooth interpolated transition pixels, got {intermediate}"
+        );
+    }
+
+    #[test]
+    fn resample_enforces_premultiplied_alpha_invariant() {
+        // High-contrast transparent edge triggers bicubic overshoot lobes.
+        let (sw, sh) = (8, 8);
+        let mut src = Vec::with_capacity(sw * sh * 4);
+        for y in 0..sh {
+            for x in 0..sw {
+                if (x + y) % 2 == 0 {
+                    src.extend_from_slice(&[200, 180, 160, 200]);
+                } else {
+                    src.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        let (dw, dh) = (32, 32);
+        let mut dst = vec![0u8; dw * dh * 4];
+        assert!(resample_pbgra_viewport(
+            &src,
+            (sw, sh),
+            ViewportRect {
+                x: 0.0,
+                y: 0.0,
+                w: sw as f64,
+                h: sh as f64,
+            },
+            &mut dst,
+            (dw, dh),
+        ));
+        for px in dst.chunks_exact(4) {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+        }
+    }
+
+    #[test]
+    fn resample_downscale_averages_checkerboard() {
+        let (sw, sh) = (32, 32);
+        let mut src = Vec::with_capacity(sw * sh * 4);
+        for y in 0..sh {
+            for x in 0..sw {
+                let v = if (x + y) % 2 == 0 { 0u8 } else { 255u8 };
+                src.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let (dw, dh) = (8, 8);
+        let mut dst = vec![0u8; dw * dh * 4];
+        assert!(resample_pbgra_viewport(
+            &src,
+            (sw, sh),
+            ViewportRect {
+                x: 0.0,
+                y: 0.0,
+                w: sw as f64,
+                h: sh as f64,
+            },
+            &mut dst,
+            (dw, dh),
+        ));
+        // Center pixels should average close to mid-gray (~128), not alias to 0 or 255.
+        let center_idx = (4 * dw + 4) * 4;
+        let center_v = dst[center_idx];
+        assert!(
+            (100..=156).contains(&center_v),
+            "expected anti-aliased gray near 128, got {center_v}"
+        );
+    }
+
+    #[test]
+    fn resample_rejects_invalid_inputs() {
+        let src = vec![0u8; 4 * 4 * 4];
+        let mut dst = vec![0u8; 4 * 4 * 4];
+        let full = ViewportRect {
+            x: 0.0,
+            y: 0.0,
+            w: 4.0,
+            h: 4.0,
+        };
+        assert!(!resample_pbgra_viewport(&src, (0, 4), full, &mut dst, (4, 4)));
+        assert!(!resample_pbgra_viewport(
+            &src,
+            (4, 4),
+            ViewportRect {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 4.0,
+            },
+            &mut dst,
+            (4, 4),
+        ));
+        assert!(!resample_pbgra_viewport(
+            &src[..8],
+            (4, 4),
+            full,
+            &mut dst,
+            (4, 4),
+        ));
     }
 }

@@ -124,14 +124,25 @@ Note: `rightclick-test` with no arguments auto-probes candidate `target/.../righ
 
 ## Installing, uninstalling, and Explorer reload
 
-Registration is **per-user (HKCU) only** — no admin rights needed and no global Windows modifications. **Never** auto-register during compilation, and **ask before restarting Explorer**.
+Registration is **per-user (HKCU) only** — no admin rights needed and no global Windows modifications. **Never** auto-register during compilation itself (e.g., via `build.rs`), **but agents must always build, install, and restart Explorer after making code changes** so the updated DLL is live right away:
 
 ```powershell
-# Register from repo build output (defaults to -Arch arm64; supports -Arch x64, -DllPath, -DebugBuild)
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 -Arch arm64
+# Stop Explorer to unlock the DLL, build + install for the current arch (arm64 | x64), and restart
+Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 500
+try {
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 -Arch arm64
+    if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 -Arch arm64
+    if ($LASTEXITCODE -ne 0) { throw "Install failed" }
+}
+finally {
+    Start-Process explorer.exe
+}
 
-# Restart Explorer so it loads/releases rightclick_shell.dll (prompts unless -Force)
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/restart-explorer.ps1
+# Or run each step individually:
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/restart-explorer.ps1 -Force
 
 # Remove PikaPikaView handler keys and CLSID
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1
@@ -183,5 +194,5 @@ The DLL runs **inside `explorer.exe`**. Stability always beats features:
 - **Do not block Explorer's UI thread.** Image decoding and `ShellExecuteW` stay on the popup worker thread.
 - **No network requests, undocumented Explorer hooks, or DLL injection.**
 - **Bound all untrusted image input** (file size limit, WIC container GUID check, 100 MP cap).
-- **Verify DLL changes with `rightclick-test`** before asking the user to restart Explorer.
+- **After any code change, always build, install (`scripts/install.ps1`), and restart Explorer** (stopping `explorer.exe` first if the DLL is locked, and starting it back in a `finally` block). Verify DLL changes with `rightclick-test` when applicable.
 - **Keep `Cargo.lock` committed** and update registry scripts + `installer/pikapikaview.iss` together whenever CLSID, handler names, extensions, or DLL filename change.
