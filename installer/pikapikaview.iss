@@ -82,7 +82,16 @@ FinishedLabelNoIcons=Setup has finished installing [name] on your computer.%n%nH
 [Tasks]
 Name: "ext_jpg"; Description: "JPEG images (.jpg, .jpeg)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
 Name: "ext_png"; Description: "PNG images (.png)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
+Name: "ext_bmp"; Description: "BMP images (.bmp, .dib)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
+Name: "ext_gif"; Description: "GIF images (.gif)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
+Name: "ext_tiff"; Description: "TIFF images (.tif, .tiff)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
+Name: "ext_ico"; Description: "ICO icons (.ico)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
+Name: "ext_jxr"; Description: "JPEG XR images (.jxr, .hdp, .wdp)"; GroupDescription: "Register preview handler for:"; Flags: checkedonce
 Name: "open_on_click"; Description: "Open image in default viewer when clicking the preview"; GroupDescription: "Behavior:"; Flags: checkedonce
+Name: "size_192"; Description: "Small (192 px)"; GroupDescription: "Preview size:"; Flags: exclusive unchecked
+Name: "size_256"; Description: "Default (256 px)"; GroupDescription: "Preview size:"; Flags: exclusive
+Name: "size_384"; Description: "Large (384 px)"; GroupDescription: "Preview size:"; Flags: exclusive unchecked
+Name: "size_512"; Description: "Extra large (512 px)"; GroupDescription: "Preview size:"; Flags: exclusive unchecked
 
 [Files]
 Source: "..\target\{#RustTarget}\release\{#DllFile}"; DestDir: "{app}"; Flags: ignoreversion restartreplace
@@ -104,15 +113,37 @@ Root: HKCU; Subkey: "Software\Classes\CLSID\{#AppClsid}\InprocServer32"; ValueTy
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpg\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_jpg
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_jpg
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.png\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_png
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.bmp\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_bmp
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.dib\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_bmp
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.gif\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_gif
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.tif\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_tiff
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.tiff\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_tiff
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.ico\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_ico
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jxr\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_jxr
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.hdp\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_jxr
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.wdp\ShellEx\ContextMenuHandlers\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{#AppClsid}"; Flags: uninsdeletekey; Tasks: ext_jxr
 
 ; Remove extension registrations if the user unchecked them during reinstall/upgrade
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpg\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_jpg')
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_jpg')
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.png\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_png')
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.bmp\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_bmp')
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.dib\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_bmp')
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.gif\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_gif')
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.tif\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_tiff')
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.tiff\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_tiff')
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.ico\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_ico')
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jxr\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_jxr')
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.hdp\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_jxr')
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.wdp\ShellEx\ContextMenuHandlers\{#AppName}"; Flags: deletekey dontcreatekey; Check: not WizardIsTaskSelected('ext_jxr')
 
 ; Behavior preferences (read dynamically by PikaPikaView)
 Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "OpenOnClick"; ValueData: "1"; Flags: uninsdeletekey; Tasks: open_on_click
 Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "OpenOnClick"; ValueData: "0"; Flags: uninsdeletekey; Check: not WizardIsTaskSelected('open_on_click')
+Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "PreviewSize"; ValueData: "192"; Flags: uninsdeletekey; Tasks: size_192
+Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "PreviewSize"; ValueData: "256"; Flags: uninsdeletekey; Tasks: size_256
+Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "PreviewSize"; ValueData: "384"; Flags: uninsdeletekey; Tasks: size_384
+Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "PreviewSize"; ValueData: "512"; Flags: uninsdeletekey; Tasks: size_512
 
 ; Clean up legacy handler names if present from earlier builds
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpg\ShellEx\ContextMenuHandlers\RustyClicks"; Flags: deletekey dontcreatekey

@@ -13,7 +13,7 @@ $Clsid = "{A7AA0327-26DA-4EB4-9AEF-E0F214BEDB55}"
 $ClsidName = "PikaPikaView Shell Extension"
 $HandlerName = "PikaPikaView"
 $LegacyHandlerNames = @("RustyClicks", "RightClick")
-$Extensions = @(".jpg", ".jpeg", ".png")
+$Extensions = @(".jpg", ".jpeg", ".png", ".bmp", ".dib", ".gif", ".tif", ".tiff", ".ico", ".jxr", ".hdp", ".wdp")
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 
@@ -46,7 +46,7 @@ Set-ItemProperty -Path $clsidKey -Name "(Default)" -Value $ClsidName
 Set-ItemProperty -Path $inprocKey -Name "(Default)" -Value $DllPath
 Set-ItemProperty -Path $inprocKey -Name "ThreadingModel" -Value "Apartment"
 
-# 2. Register classic context menu handler for JPEG and PNG only
+# 2. Register classic context menu handler for supported image formats
 foreach ($ext in $Extensions) {
     foreach ($legacyName in $LegacyHandlerNames) {
         $legacyKey = "Registry::HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\$ext\ShellEx\ContextMenuHandlers\$legacyName"

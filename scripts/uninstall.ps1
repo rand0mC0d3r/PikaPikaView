@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 
 $Clsid = "{A7AA0327-26DA-4EB4-9AEF-E0F214BEDB55}"
 $HandlerNames = @("PikaPikaView", "RustyClicks", "RightClick")
-$Extensions = @(".jpg", ".jpeg", ".png")
+$Extensions = @(".jpg", ".jpeg", ".png", ".bmp", ".dib", ".gif", ".tif", ".tiff", ".ico", ".jxr", ".hdp", ".wdp")
 
 Write-Host "Unregistering PikaPikaView for current user..." -ForegroundColor Cyan
 

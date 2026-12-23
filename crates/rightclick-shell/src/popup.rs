@@ -58,6 +58,9 @@ const ERROR_PANEL_HEIGHT_LOGICAL: i32 = 76;
 const WATCH_TIMER_ID: usize = 1;
 const WATCH_INTERVAL_MS: u32 = 60;
 const POPUP_CLASS_NAME: &str = "PikaPikaViewPreviewPopupClass";
+const CONFIG_SUBKEY: &str = r"Software\PikaPikaView";
+const MIN_PREVIEW_DIM_LOGICAL: u32 = 64;
+const MAX_CONFIG_PREVIEW_DIM_LOGICAL: u32 = 1024;
 
 /// Monotonic generation counter and HWND slot ensuring at most one preview
 /// popup can ever be active at a time in the host process.
@@ -112,16 +115,30 @@ struct WindowState {
     menu_hwnd: HWND,
 }
 
+fn read_config_dword(value_name: &str) -> Option<u32> {
+    match WsHkey::CURRENT_USER.RegGetValue(
+        Some(CONFIG_SUBKEY),
+        Some(value_name),
+        co::RRF::RT_REG_DWORD,
+    ) {
+        Ok(RegistryValue::Dword(v)) => Some(v),
+        _ => None,
+    }
+}
+
 /// Reads the user's `OpenOnClick` preference from `HKCU\Software\PikaPikaView`.
 /// Defaults to `true` when the key or value is absent.
 fn is_open_on_click_enabled() -> bool {
-    match WsHkey::CURRENT_USER.RegGetValue(
-        Some(r"Software\PikaPikaView"),
-        Some("OpenOnClick"),
-        co::RRF::RT_REG_DWORD,
-    ) {
-        Ok(RegistryValue::Dword(v)) => v != 0,
-        _ => true,
+    read_config_dword("OpenOnClick").is_none_or(|v| v != 0)
+}
+
+/// Reads the user's `PreviewSize` preference (logical pixels at 96 DPI) from
+/// `HKCU\Software\PikaPikaView`, clamped to a safe range.
+/// Defaults to `MAX_PREVIEW_DIM` when absent or zero.
+fn preview_max_dim_logical() -> u32 {
+    match read_config_dword("PreviewSize") {
+        Some(v) if v > 0 => v.clamp(MIN_PREVIEW_DIM_LOGICAL, MAX_CONFIG_PREVIEW_DIM_LOGICAL),
+        _ => MAX_PREVIEW_DIM,
     }
 }
 
@@ -644,7 +661,7 @@ fn load_content(path: &PathBuf, dpi: u32) -> PopupContent {
         _ => return PopupContent::Failed("Cannot read file metadata".to_string()),
     };
 
-    let max_px = scale_for_dpi(MAX_PREVIEW_DIM as i32, dpi).max(1) as u32;
+    let max_px = scale_for_dpi(preview_max_dim_logical() as i32, dpi).max(1) as u32;
     match wic::decode_thumbnail(path, max_px) {
         Ok(thumb) => match wic::bgra_to_hbitmap(thumb.thumb_w, thumb.thumb_h, &thumb.bgra) {
             Some(hbitmap) => PopupContent::Ready {

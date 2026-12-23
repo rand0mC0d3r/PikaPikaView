@@ -20,17 +20,24 @@ pub const COMMAND_VERB: &str = "pikapikaview";
 /// Help text for the menu item.
 pub const COMMAND_HELP_TEXT: &str = "Show PikaPikaView metadata for the selected image";
 
-/// File extensions registered in Phase 1 (lowercase, without leading dot).
-pub const SUPPORTED_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png"];
+/// File extensions registered for context-menu previews (lowercase, without leading dot).
+pub const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "bmp", "dib", "gif", "tif", "tiff", "ico", "jxr", "hdp", "wdp",
+];
 
 /// Maximum preview bounding box in logical pixels (used starting in Phase 3).
 pub const MAX_PREVIEW_DIM: u32 = 256;
 
-/// Supported image formats for Phase 1.
+/// Supported image formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageFormat {
     Jpeg,
     Png,
+    Bmp,
+    Gif,
+    Tiff,
+    Ico,
+    JpegXr,
 }
 
 impl ImageFormat {
@@ -39,6 +46,11 @@ impl ImageFormat {
         match self {
             Self::Jpeg => "JPEG",
             Self::Png => "PNG",
+            Self::Bmp => "BMP",
+            Self::Gif => "GIF",
+            Self::Tiff => "TIFF",
+            Self::Ico => "ICO",
+            Self::JpegXr => "JPEG XR",
         }
     }
 }
@@ -159,6 +171,23 @@ pub fn detect_format_from_bytes(header: &[u8]) -> Option<ImageFormat> {
     if header.len() >= 3 && header[..3] == [0xFF, 0xD8, 0xFF] {
         return Some(ImageFormat::Jpeg);
     }
+    if header.len() >= 2 && header[..2] == *b"BM" {
+        return Some(ImageFormat::Bmp);
+    }
+    if header.len() >= 6 && (header[..6] == *b"GIF87a" || header[..6] == *b"GIF89a") {
+        return Some(ImageFormat::Gif);
+    }
+    if header.len() >= 4
+        && (header[..4] == [b'I', b'I', 42, 0] || header[..4] == [b'M', b'M', 0, 42])
+    {
+        return Some(ImageFormat::Tiff);
+    }
+    if header.len() >= 4 && header[..4] == [0x00, 0x00, 0x01, 0x00] {
+        return Some(ImageFormat::Ico);
+    }
+    if header.len() >= 3 && header[..3] == [b'I', b'I', 0xBC] {
+        return Some(ImageFormat::JpegXr);
+    }
     None
 }
 
@@ -247,6 +276,15 @@ mod tests {
         assert!(is_supported_extension(Path::new("photo.jpg")));
         assert!(is_supported_extension(Path::new("PHOTO.JPEG")));
         assert!(is_supported_extension(Path::new("icon.PnG")));
+        assert!(is_supported_extension(Path::new("bitmap.bmp")));
+        assert!(is_supported_extension(Path::new("bitmap.DIB")));
+        assert!(is_supported_extension(Path::new("anim.gif")));
+        assert!(is_supported_extension(Path::new("scan.tif")));
+        assert!(is_supported_extension(Path::new("scan.TIFF")));
+        assert!(is_supported_extension(Path::new("app.ico")));
+        assert!(is_supported_extension(Path::new("hdr.jxr")));
+        assert!(is_supported_extension(Path::new("hdr.hdp")));
+        assert!(is_supported_extension(Path::new("hdr.wdp")));
         assert!(!is_supported_extension(Path::new("doc.pdf")));
         assert!(!is_supported_extension(Path::new("noext")));
     }
@@ -261,7 +299,29 @@ mod tests {
             detect_format_from_bytes(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00]),
             Some(ImageFormat::Png)
         );
-        assert_eq!(detect_format_from_bytes(b"GIF89a"), None);
+        assert_eq!(
+            detect_format_from_bytes(&[b'B', b'M', 0x00, 0x00]),
+            Some(ImageFormat::Bmp)
+        );
+        assert_eq!(detect_format_from_bytes(b"GIF89a"), Some(ImageFormat::Gif));
+        assert_eq!(detect_format_from_bytes(b"GIF87a"), Some(ImageFormat::Gif));
+        assert_eq!(
+            detect_format_from_bytes(&[b'I', b'I', 42, 0]),
+            Some(ImageFormat::Tiff)
+        );
+        assert_eq!(
+            detect_format_from_bytes(&[b'M', b'M', 0, 42]),
+            Some(ImageFormat::Tiff)
+        );
+        assert_eq!(
+            detect_format_from_bytes(&[0x00, 0x00, 0x01, 0x00]),
+            Some(ImageFormat::Ico)
+        );
+        assert_eq!(
+            detect_format_from_bytes(&[b'I', b'I', 0xBC, 0x01]),
+            Some(ImageFormat::JpegXr)
+        );
+        assert_eq!(detect_format_from_bytes(b"WEBP"), None);
         assert_eq!(detect_format_from_bytes(&[]), None);
     }
 

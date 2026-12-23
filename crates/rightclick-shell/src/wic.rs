@@ -1,4 +1,4 @@
-//! Windows Imaging Component (WIC) JPEG/PNG thumbnail decoder.
+//! Windows Imaging Component (WIC) thumbnail decoder.
 //!
 //! Keeps decoding bounded, preserves aspect ratio, and outputs premultiplied
 //! `32bppPBGRA` pixels suitable for direct GDI rendering via `AlphaBlend` or
@@ -14,9 +14,10 @@ use windows::Win32::Graphics::Gdi::{
     HGDIOBJ,
 };
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
-    GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapInterpolationModeFant,
-    WICDecodeMetadataCacheOnDemand,
+    CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatGif,
+    GUID_ContainerFormatIco, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
+    GUID_ContainerFormatTiff, GUID_ContainerFormatWmp, GUID_WICPixelFormat32bppPBGRA,
+    IWICImagingFactory, WICBitmapInterpolationModeFant, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows_core::{GUID, PCWSTR};
@@ -44,12 +45,22 @@ fn container_to_format(guid: GUID) -> Option<ImageFormat> {
         Some(ImageFormat::Jpeg)
     } else if guid == GUID_ContainerFormatPng {
         Some(ImageFormat::Png)
+    } else if guid == GUID_ContainerFormatBmp {
+        Some(ImageFormat::Bmp)
+    } else if guid == GUID_ContainerFormatGif {
+        Some(ImageFormat::Gif)
+    } else if guid == GUID_ContainerFormatTiff {
+        Some(ImageFormat::Tiff)
+    } else if guid == GUID_ContainerFormatIco {
+        Some(ImageFormat::Ico)
+    } else if guid == GUID_ContainerFormatWmp {
+        Some(ImageFormat::JpegXr)
     } else {
         None
     }
 }
 
-/// Decodes a JPEG or PNG file into a premultiplied `32bppPBGRA` thumbnail bounded
+/// Decodes a supported image file into a premultiplied `32bppPBGRA` thumbnail bounded
 /// by `max_dim × max_dim` physical pixels while preserving aspect ratio.
 pub fn decode_thumbnail(path: &Path, max_dim: u32) -> Result<DecodedThumbnail, String> {
     let start = Instant::now();
@@ -81,7 +92,7 @@ pub fn decode_thumbnail(path: &Path, max_dim: u32) -> Result<DecodedThumbnail, S
     let container_guid = unsafe { decoder.GetContainerFormat() }
         .map_err(|e| format!("Could not query image format: {e}"))?;
     let format = container_to_format(container_guid)
-        .ok_or_else(|| "Unsupported image container (only JPEG and PNG)".to_string())?;
+        .ok_or_else(|| "Unsupported image container".to_string())?;
 
     // SAFETY: Reads the primary image frame (index 0).
     let frame = unsafe { decoder.GetFrame(0) }.map_err(|e| format!("Could not read frame: {e}"))?;
