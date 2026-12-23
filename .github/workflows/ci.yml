@@ -97,10 +97,44 @@ jobs:
       - name: Verify installer artifact
         shell: pwsh
         run: |
-          $exe = "dist\PikaPikaView-${{ steps.meta.outputs.version }}-setup-${{ matrix.arch }}.exe"
+          $version = "${{ steps.meta.outputs.version }}"
+          $arch = "${{ matrix.arch }}"
+          $exe = "dist\PikaPikaView-$version-setup-$arch.exe"
+          $dll = "target\${{ matrix.target }}\release\rightclick_shell.dll"
           if (-not (Test-Path $exe)) { throw "Expected installer not found: $exe" }
-          Get-Item $exe | Format-List Name, Length
-          Get-FileHash $exe -Algorithm SHA256 | Format-List
+          if (-not (Test-Path $dll)) { throw "Expected DLL not found: $dll" }
+
+          $exeItem = Get-Item $exe
+          $dllItem = Get-Item $dll
+          $sha256 = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          $exeItem | Format-List Name, Length
+          $dllItem | Format-List Name, Length
+          Write-Host "SHA256: $sha256"
+
+          $meta = [ordered]@{
+            arch           = $arch
+            version        = $version
+            installerName  = $exeItem.Name
+            installerBytes = $exeItem.Length
+            dllBytes       = $dllItem.Length
+            sha256         = $sha256
+          }
+          $meta | ConvertTo-Json | Set-Content -Path "dist\meta-$arch.json" -Encoding UTF8
+
+          $fmtSize = {
+            param([long]$b)
+            if ($b -ge 1MB) { "{0:N2} MB ({1:N0} B)" -f ($b / 1MB), $b }
+            else { "{0:N1} KB ({1:N0} B)" -f ($b / 1KB), $b }
+          }
+          @(
+            "### Build Sizes ($arch)"
+            ""
+            "| Artifact | File | Size | SHA256 |"
+            "| --- | --- | ---: | --- |"
+            "| Installer | ``$($exeItem.Name)`` | $(& $fmtSize $exeItem.Length) | ``$sha256`` |"
+            "| Shell DLL | ``$($dllItem.Name)`` | $(& $fmtSize $dllItem.Length) | - |"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
@@ -108,3 +142,109 @@ jobs:
           name: PikaPikaView-${{ steps.meta.outputs.version }}-setup-${{ matrix.arch }}
           path: dist/PikaPikaView-${{ steps.meta.outputs.version }}-setup-${{ matrix.arch }}.exe
           if-no-files-found: error
+
+      - name: Upload release metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-meta-${{ matrix.arch }}
+          path: dist/meta-${{ matrix.arch }}.json
+          retention-days: 7
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: installer
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: PikaPikaView-*-setup-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Download release metadata
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-meta-*
+          path: release-meta
+          merge-multiple: true
+
+      - name: Prepare checksums and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd release-assets
+            sha256sum *.exe > SHA256SUMS.txt
+          )
+
+          python3 - <<'EOF'
+          import glob, json, os
+
+          def fmt_size(b: int) -> str:
+              if b >= 1024 * 1024:
+                  return f"{b / (1024 * 1024):.2f} MB ({b:,} B)"
+              return f"{b / 1024:.1f} KB ({b:,} B)"
+
+          entries = []
+          for path in sorted(glob.glob("release-meta/meta-*.json")):
+              with open(path, "r", encoding="utf-8-sig") as f:
+                  entries.append(json.load(f))
+
+          if not entries:
+              raise SystemExit("No release metadata files found.")
+
+          lines = [
+              "## Downloads",
+              "",
+              "| Architecture | Installer | Installer Size | DLL Size | SHA256 |",
+              "| --- | --- | ---: | ---: | --- |",
+          ]
+          for e in entries:
+              lines.append(
+                  f"| `{e['arch']}` | `{e['installerName']}` | "
+                  f"{fmt_size(int(e['installerBytes']))} | "
+                  f"{fmt_size(int(e['dllBytes']))} | "
+                  f"`{e['sha256']}` |"
+              )
+          lines.extend([
+              "",
+              "Checksums for all installers are also attached in `SHA256SUMS.txt`.",
+          ])
+
+          notes = "\n".join(lines) + "\n"
+          with open("release-notes.md", "w", encoding="utf-8") as f:
+              f.write(notes)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write(notes)
+          EOF
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            extra_args=()
+            if [[ "$TAG" == *-* ]]; then
+              extra_args+=(--prerelease)
+            fi
+            gh release create "$TAG" release-assets/* \
+              --title "PikaPikaView $TAG" \
+              --notes-file release-notes.md \
+              --verify-tag \
+              "${extra_args[@]}"
+          fi
