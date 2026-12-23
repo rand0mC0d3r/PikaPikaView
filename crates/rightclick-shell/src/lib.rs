@@ -1,7 +1,8 @@
 //! PikaPikaView native COM shell extension.
 //!
 //! Exports `DllGetClassObject` and `DllCanUnloadNow` for per-user classic
-//! Windows Explorer context menu integration on JPEG and PNG files.
+//! Windows Explorer context menu integration on supported image formats
+//! (JPEG, PNG, BMP, GIF, TIFF, ICO, JPEG XR).
 //!
 //! - Keeps the classic context menu in **100% native Windows 11 dark mode** by
 //!   inserting a normal `MFT_STRING` item (`"PikaPikaView"`) with a 16×16 ARGB icon.
@@ -13,29 +14,30 @@ mod popup;
 mod wic;
 
 use std::ffi::c_void;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rightclick_core::{
-    COMMAND_HELP_TEXT, COMMAND_VERB, MENU_TEXT, ResourceLimits, inspect_file,
-    is_supported_extension,
+    CLSID_RIGHTCLICK_U128, COMMAND_HELP_TEXT, COMMAND_VERB, MENU_TEXT, ResourceLimits,
+    inspect_file, is_supported_extension,
 };
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER,
     HINSTANCE, LPARAM, LRESULT, S_FALSE, S_OK, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HBITMAP,
-    HGDIOBJ,
+use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HGDIOBJ};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
 };
 use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, IClassFactory, IClassFactory_Impl, IDataObject, TYMED_HGLOBAL,
 };
 use windows::Win32::System::Ole::{CF_HDROP, ReleaseStgMedium};
-use windows::Win32::System::Registry::HKEY;
+use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
@@ -46,16 +48,15 @@ use windows::Win32::UI::Shell::{
     IContextMenu2_Impl, IContextMenu3, IContextMenu3_Impl, IShellExtInit, IShellExtInit_Impl,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    HMENU, InsertMenuItemW, MENUITEMINFOW, MFT_STRING, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID,
-    MIIM_STRING,
+    HMENU, InsertMenuItemW, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MENUITEMINFOW, MFT_STRING,
+    MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STRING, MessageBoxW,
 };
-use windows_core::{BOOL, GUID, HRESULT, Interface, PSTR, PWSTR, Result, implement};
-use winsafe::{GetFileAttributes, HKEY as WsHkey, HWND as WsHwnd, RegistryValue, co};
+use windows_core::{BOOL, GUID, HRESULT, Interface, PCWSTR, PSTR, PWSTR, Result, implement};
 
 use popup::PopupHandle;
 
 /// Stable CLSID matching `{A7AA0327-26DA-4EB4-9AEF-E0F214BEDB55}`.
-pub const CLSID_RIGHTCLICK: GUID = GUID::from_u128(0xA7AA0327_26DA_4EB4_9AEF_E0F214BEDB55);
+pub const CLSID_RIGHTCLICK: GUID = GUID::from_u128(CLSID_RIGHTCLICK_U128);
 
 const SEVERITY_SUCCESS: u32 = 0;
 
@@ -98,16 +99,30 @@ pub(crate) fn to_wide_null(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+pub(crate) fn path_to_wide_null(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
 /// Checks Windows 11 app theme preference (`AppsUseLightTheme`).
 fn is_dark_theme() -> bool {
-    match WsHkey::CURRENT_USER.RegGetValue(
-        Some(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
-        Some("AppsUseLightTheme"),
-        co::RRF::RT_REG_DWORD,
-    ) {
-        Ok(RegistryValue::Dword(v)) => v == 0,
-        _ => true,
-    }
+    let mut value: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `value` and `size` match `RRF_RT_REG_DWORD`; wide literals are NUL-terminated.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            windows_core::w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            windows_core::w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut c_void),
+            Some(&mut size),
+        )
+    };
+    if status.is_ok() { value == 0 } else { true }
 }
 
 /// Theme-aware palette (BGR `COLORREF`).
@@ -138,14 +153,17 @@ pub(crate) fn current_palette() -> Palette {
 
 /// Checks whether a file path is a local, non-placeholder regular file.
 fn is_local_accessible_file(path: &Path) -> bool {
-    let Ok(attrs) = GetFileAttributes(&path.to_string_lossy()) else {
+    let wide = path_to_wide_null(path);
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path.
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
         return false;
-    };
+    }
 
-    let skip_mask = co::FILE_ATTRIBUTE::OFFLINE
-        | co::FILE_ATTRIBUTE::RECALL_ON_OPEN
-        | co::FILE_ATTRIBUTE::RECALL_ON_DATA_ACCESS;
-    !attrs.has(skip_mask)
+    let skip_mask = FILE_ATTRIBUTE_OFFLINE.0
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
+    (attrs & skip_mask) == 0
 }
 
 /// Copies a UTF-16 string into a caller-provided buffer with NUL termination.
@@ -156,12 +174,14 @@ unsafe fn copy_wide_to_buf(text: &str, dest: *mut u16, max_chars: usize) -> Resu
     if dest.is_null() || max_chars == 0 {
         return Err(E_INVALIDARG.into());
     }
-    let units: Vec<u16> = text.encode_utf16().take(max_chars - 1).collect();
-    // SAFETY: Caller guarantees `dest` holds at least `max_chars` elements and `units.len() < max_chars`.
-    unsafe {
-        ptr::copy_nonoverlapping(units.as_ptr(), dest, units.len());
-        *dest.add(units.len()) = 0;
+    // SAFETY: Caller guarantees `dest` holds at least `max_chars` elements.
+    let out = unsafe { std::slice::from_raw_parts_mut(dest, max_chars) };
+    let mut written = 0;
+    for unit in text.encode_utf16().take(max_chars - 1) {
+        out[written] = unit;
+        written += 1;
     }
+    out[written] = 0;
     Ok(())
 }
 
@@ -173,16 +193,14 @@ unsafe fn copy_ansi_to_buf(text: &str, dest: *mut u8, max_bytes: usize) -> Resul
     if dest.is_null() || max_bytes == 0 {
         return Err(E_INVALIDARG.into());
     }
-    let bytes: Vec<u8> = text
-        .bytes()
-        .map(|b| if b.is_ascii() { b } else { b'?' })
-        .take(max_bytes - 1)
-        .collect();
-    // SAFETY: Caller guarantees `dest` holds at least `max_bytes` bytes and `bytes.len() < max_bytes`.
-    unsafe {
-        ptr::copy_nonoverlapping(bytes.as_ptr(), dest, bytes.len());
-        *dest.add(bytes.len()) = 0;
+    // SAFETY: Caller guarantees `dest` holds at least `max_bytes` bytes.
+    let out = unsafe { std::slice::from_raw_parts_mut(dest, max_bytes) };
+    let mut written = 0;
+    for byte in text.bytes().take(max_bytes - 1) {
+        out[written] = if byte.is_ascii() { byte } else { b'?' };
+        written += 1;
     }
+    out[written] = 0;
     Ok(())
 }
 
@@ -233,38 +251,11 @@ fn create_menu_icon(size: i32) -> Option<HBITMAP> {
         return None;
     }
 
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: size,
-            biHeight: -size,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    let mut bits_ptr: *mut c_void = ptr::null_mut();
-    let hbitmap =
-        unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0).ok()? };
-    if hbitmap.0.is_null() || bits_ptr.is_null() {
-        if !hbitmap.0.is_null() {
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(hbitmap.0));
-            }
-        }
-        return None;
-    }
-
-    let total_bytes = (size as usize) * (size as usize) * 4;
-    let pixels = unsafe { std::slice::from_raw_parts_mut(bits_ptr as *mut u8, total_bytes) };
     let s = size as usize;
     let pad = (s / 8).max(1);
+    let mut pixels = vec![0u8; s * s * 4];
     for y in 0..s {
         for x in 0..s {
-            let idx = (y * s + x) * 4;
             let in_rect = x >= pad && y >= pad && x + pad < s && y + pad < s;
             let color = if !in_rect {
                 [0x00, 0x00, 0x00, 0x00]
@@ -273,11 +264,12 @@ fn create_menu_icon(size: i32) -> Option<HBITMAP> {
             } else {
                 PIXEL_FILL_BGRA
             };
+            let idx = (y * s + x) * 4;
             pixels[idx..idx + 4].copy_from_slice(&color);
         }
     }
 
-    Some(hbitmap)
+    wic::bgra_to_hbitmap(size as u32, size as u32, &pixels)
 }
 
 #[implement(IClassFactory)]
@@ -512,25 +504,34 @@ impl IContextMenu_Impl for RightClickMenu_Impl {
 
             let (title, body, flags) = match inspect_file(&path, ResourceLimits::default()) {
                 Ok(mut meta) => {
-                    if let Ok(thumb) = wic::decode_thumbnail(&path, 16) {
-                        meta.dimensions = Some((thumb.orig_w, thumb.orig_h));
+                    if let Ok(dims) = wic::read_image_dimensions(&path) {
+                        meta.dimensions = Some(dims);
                     }
                     (
                         "PikaPikaView — File Info",
                         meta.format_summary(),
-                        co::MB::OK | co::MB::ICONINFORMATION,
+                        MB_OK | MB_ICONINFORMATION,
                     )
                 }
                 Err(err) => (
                     "PikaPikaView — Error",
                     format!("Could not inspect file:\n{}\n\n{err}", path.display()),
-                    co::MB::OK | co::MB::ICONWARNING,
+                    MB_OK | MB_ICONWARNING,
                 ),
             };
 
-            // SAFETY: `info.hwnd` is provided by Explorer for the duration of `InvokeCommand`.
-            let hwnd = unsafe { WsHwnd::from_ptr(info.hwnd.0) };
-            let _ = hwnd.MessageBox(&body, title, flags);
+            let body_wide = to_wide_null(&body);
+            let title_wide = to_wide_null(title);
+            // SAFETY: `info.hwnd` is provided by Explorer for the duration of `InvokeCommand`,
+            // and both string buffers are NUL-terminated UTF-16.
+            unsafe {
+                let _ = MessageBoxW(
+                    Some(info.hwnd),
+                    PCWSTR(body_wide.as_ptr()),
+                    PCWSTR(title_wide.as_ptr()),
+                    flags,
+                );
+            }
 
             Ok(())
         }));

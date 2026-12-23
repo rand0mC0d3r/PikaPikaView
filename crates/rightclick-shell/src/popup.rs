@@ -23,33 +23,42 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::time::Duration;
 
-use rightclick_core::{MAX_PREVIEW_DIM, ResourceLimits, format_file_size};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use rightclick_core::{ImageFormat, MAX_PREVIEW_DIM, ResourceLimits, format_file_size};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, DeleteObject, HBITMAP, HDC, HGDIOBJ,
+    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, BeginPaint, BitBlt, CLIP_DEFAULT_PRECIS,
+    CreateCompatibleDC, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_QUALITY, DT_CENTER,
+    DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
+    EndPaint, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, FillRect, GetMonitorInfoW, HBITMAP, HBRUSH, HDC,
+    HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
+    RegQueryValueExW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
-    GetWindowLongPtrW, HTCLIENT, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SetCursor, SetTimer,
-    SetWindowLongPtrW, TranslateMessage, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_LBUTTONDOWN,
-    WM_MOUSEACTIVATE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EnumThreadWindows, GWLP_USERDATA, GetClassNameW, GetClientRect, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsWindow,
+    IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_CLOSE, WM_CREATE, WM_DESTROY,
+    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows_core::PCWSTR;
-use winsafe::{
-    COLORREF, DwmAttr, EnumThreadWindows, GetCursorPos, HBITMAP as WsHbitmap, HBRUSH as WsHbrush,
-    HDC as WsHdc, HFONT as WsHfont, HKEY as WsHkey, HMONITOR as WsHmonitor, HWND as WsHwnd,
-    HwndPlace, POINT as WsPoint, RECT as WsRect, RegistryValue, SIZE as WsSize, co,
-};
+use windows_core::{BOOL, PCWSTR, w};
 
 use crate::{
-    INFO_GAP_LOGICAL, INFO_HEIGHT_LOGICAL, MIN_PANEL_WIDTH_LOGICAL, PADDING_LOGICAL,
-    current_palette, lock_dll, scale_for_dpi, to_wide_null, unlock_dll, wic,
+    INFO_GAP_LOGICAL, INFO_HEIGHT_LOGICAL, MIN_PANEL_WIDTH_LOGICAL, PADDING_LOGICAL, Palette,
+    current_palette, lock_dll, path_to_wide_null, scale_for_dpi, to_wide_null, unlock_dll, wic,
 };
 
 const GAP_TO_MENU_LOGICAL: i32 = 6;
@@ -58,9 +67,16 @@ const ERROR_PANEL_HEIGHT_LOGICAL: i32 = 76;
 const WATCH_TIMER_ID: usize = 1;
 const WATCH_INTERVAL_MS: u32 = 60;
 const POPUP_CLASS_NAME: &str = "PikaPikaViewPreviewPopupClass";
-const CONFIG_SUBKEY: &str = r"Software\PikaPikaView";
 const MIN_PREVIEW_DIM_LOGICAL: u32 = 64;
 const MAX_CONFIG_PREVIEW_DIM_LOGICAL: u32 = 1024;
+const MENU_CLASS_UTF16: [u16; 6] = [
+    b'#' as u16,
+    b'3' as u16,
+    b'2' as u16,
+    b'7' as u16,
+    b'6' as u16,
+    b'8' as u16,
+];
 
 /// Monotonic generation counter and HWND slot ensuring at most one preview
 /// popup can ever be active at a time in the host process.
@@ -72,6 +88,150 @@ fn is_cancelled(stop: &AtomicBool, generation: u64) -> bool {
     stop.load(Ordering::Acquire) || ACTIVE_GENERATION.load(Ordering::Acquire) != generation
 }
 
+struct PopupConfig {
+    open_on_click: bool,
+    max_dim_logical: u32,
+}
+
+fn query_reg_dword(hkey: HKEY, name: PCWSTR) -> Option<u32> {
+    let mut value: u32 = 0;
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: Valid open registry key and properly sized output buffers.
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name,
+            None,
+            Some(&mut value_type),
+            Some(&mut value as *mut u32 as *mut u8),
+            Some(&mut size),
+        )
+    };
+    if status.is_ok() && value_type == REG_DWORD && size == std::mem::size_of::<u32>() as u32 {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// Reads `OpenOnClick` and `PreviewSize` from a single `HKCU\Software\PikaPikaView` handle.
+fn read_popup_config() -> PopupConfig {
+    let mut hkey = HKEY::default();
+    // SAFETY: Static NUL-terminated subkey literal; closed before returning.
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\PikaPikaView"),
+            None,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if opened.is_err() {
+        return PopupConfig {
+            open_on_click: true,
+            max_dim_logical: MAX_PREVIEW_DIM,
+        };
+    }
+
+    let open_on_click = query_reg_dword(hkey, w!("OpenOnClick")).is_none_or(|v| v != 0);
+    let max_dim_logical = match query_reg_dword(hkey, w!("PreviewSize")) {
+        Some(v) if v > 0 => v.clamp(MIN_PREVIEW_DIM_LOGICAL, MAX_CONFIG_PREVIEW_DIM_LOGICAL),
+        _ => MAX_PREVIEW_DIM,
+    };
+
+    // SAFETY: Closes the key opened above.
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+
+    PopupConfig {
+        open_on_click,
+        max_dim_logical,
+    }
+}
+
+/// Cached GDI brushes and fonts owned for the lifetime of a popup window.
+struct PaintResources {
+    palette: Palette,
+    bg_brush: HBRUSH,
+    border_brush: HBRUSH,
+    font_primary: HFONT,
+    font_secondary: HFONT,
+}
+
+impl PaintResources {
+    fn new(palette: Palette, dpi: u32) -> Self {
+        let primary_h = scale_for_dpi(12, dpi);
+        let secondary_h = scale_for_dpi(11, dpi);
+        // SAFETY: Standard GDI solid brush and font creation; all handles freed in `Drop`.
+        unsafe {
+            let bg_brush = CreateSolidBrush(COLORREF(palette.bg));
+            let border_brush = CreateSolidBrush(COLORREF(palette.border));
+            let font_primary = CreateFontW(
+                -primary_h,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                DEFAULT_QUALITY,
+                FF_DONTCARE.0 as u32,
+                w!("Segoe UI"),
+            );
+            let font_secondary = CreateFontW(
+                -secondary_h,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                DEFAULT_QUALITY,
+                FF_DONTCARE.0 as u32,
+                w!("Segoe UI"),
+            );
+            Self {
+                palette,
+                bg_brush,
+                border_brush,
+                font_primary,
+                font_secondary,
+            }
+        }
+    }
+}
+
+impl Drop for PaintResources {
+    fn drop(&mut self) {
+        // SAFETY: Each non-null handle was created in `PaintResources::new`.
+        unsafe {
+            if !self.bg_brush.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.bg_brush.0));
+            }
+            if !self.border_brush.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.border_brush.0));
+            }
+            if !self.font_primary.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.font_primary.0));
+            }
+            if !self.font_secondary.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.font_secondary.0));
+            }
+        }
+    }
+}
+
 enum PopupContent {
     Ready {
         hbitmap: HBITMAP,
@@ -80,7 +240,7 @@ enum PopupContent {
         thumb_w: i32,
         thumb_h: i32,
         file_size: u64,
-        format_label: &'static str,
+        format: ImageFormat,
         decode_ms: f64,
     },
     Failed(String),
@@ -103,6 +263,7 @@ impl Drop for PopupContent {
 struct WindowState {
     path: PathBuf,
     content: PopupContent,
+    paint: PaintResources,
     dpi: u32,
     win_w: i32,
     win_h: i32,
@@ -115,67 +276,17 @@ struct WindowState {
     menu_hwnd: HWND,
 }
 
-fn read_config_dword(value_name: &str) -> Option<u32> {
-    match WsHkey::CURRENT_USER.RegGetValue(
-        Some(CONFIG_SUBKEY),
-        Some(value_name),
-        co::RRF::RT_REG_DWORD,
-    ) {
-        Ok(RegistryValue::Dword(v)) => Some(v),
-        _ => None,
-    }
-}
-
-/// Reads the user's `OpenOnClick` preference from `HKCU\Software\PikaPikaView`.
-/// Defaults to `true` when the key or value is absent.
-fn is_open_on_click_enabled() -> bool {
-    read_config_dword("OpenOnClick").is_none_or(|v| v != 0)
-}
-
-/// Reads the user's `PreviewSize` preference (logical pixels at 96 DPI) from
-/// `HKCU\Software\PikaPikaView`, clamped to a safe range.
-/// Defaults to `MAX_PREVIEW_DIM` when absent or zero.
-fn preview_max_dim_logical() -> u32 {
-    match read_config_dword("PreviewSize") {
-        Some(v) if v > 0 => v.clamp(MIN_PREVIEW_DIM_LOGICAL, MAX_CONFIG_PREVIEW_DIM_LOGICAL),
-        _ => MAX_PREVIEW_DIM,
-    }
-}
-
-#[inline]
-unsafe fn ws_hwnd(hwnd: HWND) -> WsHwnd {
-    // SAFETY: Caller supplies a valid Win32 HWND.
-    unsafe { WsHwnd::from_ptr(hwnd.0) }
-}
-
-#[inline]
-fn to_ws_rect(r: &RECT) -> WsRect {
-    WsRect {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    }
-}
-
-#[inline]
-fn from_ws_rect(r: WsRect) -> RECT {
-    RECT {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    }
-}
-
 fn point_in_thumb_screen(hwnd: HWND, thumb_rect: Option<RECT>) -> bool {
     let Some(r) = thumb_rect else {
         return false;
     };
-    // SAFETY: Standard Win32 screen-coordinate queries.
-    let (Ok(win_rect), Ok(pt)) = (unsafe { ws_hwnd(hwnd) }.GetWindowRect(), GetCursorPos()) else {
+    let mut win_rect = RECT::default();
+    let mut pt = POINT::default();
+    // SAFETY: Standard Win32 screen-coordinate queries into stack structs.
+    let ok = unsafe { GetWindowRect(hwnd, &mut win_rect).is_ok() && GetCursorPos(&mut pt).is_ok() };
+    if !ok {
         return false;
-    };
+    }
     let sx = pt.x - win_rect.left;
     let sy = pt.y - win_rect.top;
     sx >= r.left && sx < r.right && sy >= r.top && sy < r.bottom
@@ -207,7 +318,7 @@ fn trigger_open_once(hwnd: HWND, state: &mut WindowState) {
 }
 
 fn open_with_default_viewer(path: &std::path::Path) {
-    let file = to_wide_null(&path.to_string_lossy());
+    let file = path_to_wide_null(path);
     // SAFETY: Valid NUL-terminated UTF-16 buffer for the duration of the call.
     // Using a NULL verb lets Windows invoke the user's default association (Photos, etc.).
     // Runs on the popup's worker thread so Explorer's UI thread never blocks.
@@ -289,38 +400,59 @@ impl Drop for PopupHandle {
     }
 }
 
-fn find_menu_window(thread_id: u32) -> Option<HWND> {
-    let mut found = None;
-    let _ = EnumThreadWindows(thread_id, |hwnd| {
-        if !hwnd.IsWindowVisible() {
-            return true;
-        }
-        if let Ok(name) = hwnd.GetClassName()
-            && name == "#32768"
-            && let Ok(rect) = hwnd.GetWindowRect()
+unsafe extern "system" fn enum_menu_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: Caller guarantees `lparam` points to `Option<HWND>`.
+    if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+        return BOOL(1);
+    }
+    let mut class_buf = [0u16; 16];
+    let len = unsafe { GetClassNameW(hwnd, &mut class_buf) } as usize;
+    if len == MENU_CLASS_UTF16.len() && class_buf[..len] == MENU_CLASS_UTF16 {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
             && rect.right > rect.left
             && rect.bottom > rect.top
         {
-            found = Some(HWND(hwnd.ptr()));
-            return false; // stop enumerating
+            unsafe {
+                *(lparam.0 as *mut Option<HWND>) = Some(hwnd);
+            }
+            return BOOL(0); // stop enumerating
         }
-        true
-    });
+    }
+    BOOL(1)
+}
+
+fn find_menu_window(thread_id: u32) -> Option<HWND> {
+    let mut found: Option<HWND> = None;
+    // SAFETY: `found` outlives the synchronous `EnumThreadWindows` call.
+    unsafe {
+        let _ = EnumThreadWindows(
+            thread_id,
+            Some(enum_menu_window_proc),
+            LPARAM(&mut found as *mut Option<HWND> as isize),
+        );
+    }
     found
 }
 
 fn compute_popup_rect_from_rect(menu_rect: &RECT, win_w: i32, win_h: i32, dpi: u32) -> (i32, i32) {
     let gap = scale_for_dpi(GAP_TO_MENU_LOGICAL, dpi);
-    let monitor = WsHmonitor::MonitorFromRect(to_ws_rect(menu_rect), co::MONITOR::DEFAULTTONEAREST);
-    let work = monitor
-        .GetMonitorInfo()
-        .map(|mi| mi.rcWork)
-        .unwrap_or(WsRect {
+    // SAFETY: Valid rect reference and stack `MONITORINFO`.
+    let monitor = unsafe { MonitorFromRect(menu_rect, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let work = if unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() } {
+        mi.rcWork
+    } else {
+        RECT {
             left: 0,
             top: 0,
             right: 1920,
             bottom: 1080,
-        });
+        }
+    };
 
     let x = if menu_rect.right + gap + win_w <= work.right {
         menu_rect.right + gap
@@ -336,44 +468,39 @@ fn compute_popup_rect_from_rect(menu_rect: &RECT, win_w: i32, win_h: i32, dpi: u
 }
 
 fn read_menu_rect(menu_hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
     // SAFETY: Valid HWND returned by `EnumThreadWindows`.
-    let rect = unsafe { ws_hwnd(menu_hwnd) }.GetWindowRect().ok()?;
+    unsafe { GetWindowRect(menu_hwnd, &mut rect).ok()? };
     if rect.right > rect.left && rect.bottom > rect.top {
-        Some(from_ws_rect(rect))
+        Some(rect)
     } else {
         None
     }
 }
 
-fn draw_label(
-    hdc: &WsHdc,
-    rect: &mut WsRect,
+unsafe fn draw_label(
+    hdc: HDC,
+    rect: &mut RECT,
     text: &str,
     color: u32,
-    height_px: i32,
-    weight: co::FW,
-    flags: co::DT,
+    font: HFONT,
+    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
 ) {
-    let font = WsHfont::CreateFont(
-        WsSize::with(0, -height_px),
-        0,
-        0,
-        weight,
-        false,
-        false,
-        false,
-        co::CHARSET::DEFAULT,
-        co::OUT_PRECIS::DEFAULT,
-        co::CLIP::DEFAULT_PRECIS,
-        co::QUALITY::DEFAULT,
-        co::PITCH::DEFAULT,
-        "Segoe UI",
-    );
-    let _font_guard = font.as_ref().ok().and_then(|f| hdc.SelectObject(&**f).ok());
-    let _ = hdc.SetBkMode(co::BKMODE::TRANSPARENT);
-    // SAFETY: `color` is a valid BGR `COLORREF`.
-    let _ = hdc.SetTextColor(unsafe { COLORREF::from_raw(color) });
-    let _ = hdc.DrawText(text, rect, flags);
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: Caller supplies valid `hdc`, `rect`, and cached `font`.
+    unsafe {
+        let prev_font = if !font.0.is_null() {
+            SelectObject(hdc, HGDIOBJ(font.0))
+        } else {
+            HGDIOBJ::default()
+        };
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, COLORREF(color));
+        let _ = DrawTextW(hdc, &mut wide, rect, flags);
+        if !prev_font.0.is_null() {
+            let _ = SelectObject(hdc, prev_font);
+        }
+    }
 }
 
 unsafe extern "system" fn popup_wnd_proc(
@@ -385,9 +512,7 @@ unsafe extern "system" fn popup_wnd_proc(
     match msg {
         WM_CREATE => {
             // SAFETY: `lparam` points to `CREATESTRUCTW` containing our `WindowState` pointer.
-            let cs = unsafe {
-                &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW)
-            };
+            let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
                 let _ = SetTimer(Some(hwnd), WATCH_TIMER_ID, WATCH_INTERVAL_MS, None);
@@ -407,8 +532,10 @@ unsafe extern "system" fn popup_wnd_proc(
                     return LRESULT(0);
                 }
 
-                let menu_ws = unsafe { ws_hwnd(state.menu_hwnd) };
-                let menu_gone = !menu_ws.IsWindow() || !menu_ws.IsWindowVisible();
+                let menu_gone = unsafe {
+                    !IsWindow(Some(state.menu_hwnd)).as_bool()
+                        || !IsWindowVisible(state.menu_hwnd).as_bool()
+                };
                 if is_cancelled(&state.stop, state.generation) || menu_gone {
                     unsafe {
                         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -423,43 +550,50 @@ unsafe extern "system" fn popup_wnd_proc(
                         state.win_h,
                         state.dpi,
                     );
-                    let _ = unsafe { ws_hwnd(hwnd) }.SetWindowPos(
-                        HwndPlace::Place(co::HWND_PLACE::TOPMOST),
-                        WsPoint::with(x, y),
-                        WsSize::default(),
-                        co::SWP::NOSIZE | co::SWP::NOACTIVATE,
-                    );
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            x,
+                            y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
                 }
             }
             LRESULT(0)
         }
         WM_PAINT => {
-            let hwnd_ws = unsafe { ws_hwnd(hwnd) };
-            let Ok(hdc) = hwnd_ws.BeginPaint() else {
+            let mut ps = PAINTSTRUCT::default();
+            // SAFETY: Balanced with `EndPaint` at the end of this arm.
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if hdc.0.is_null() {
                 return LRESULT(0);
-            };
+            }
+
             let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
             if !state_ptr.is_null() {
                 let state = unsafe { &*state_ptr };
-                let palette = current_palette();
-                let client = hwnd_ws.GetClientRect().unwrap_or_default();
+                let paint = &state.paint;
+                let mut client = RECT::default();
+                let _ = unsafe { GetClientRect(hwnd, &mut client) };
 
-                // Subtle outer border + background (brushes auto-deleted on drop)
-                if let Ok(border_brush) =
-                    WsHbrush::CreateSolidBrush(unsafe { COLORREF::from_raw(palette.border) })
-                {
-                    let _ = hdc.FillRect(client, &border_brush);
-                }
-                let inner = WsRect {
-                    left: client.left + 1,
-                    top: client.top + 1,
-                    right: (client.right - 1).max(client.left),
-                    bottom: (client.bottom - 1).max(client.top),
-                };
-                if let Ok(bg_brush) =
-                    WsHbrush::CreateSolidBrush(unsafe { COLORREF::from_raw(palette.bg) })
-                {
-                    let _ = hdc.FillRect(inner, &bg_brush);
+                // Subtle outer border + background using cached brushes.
+                unsafe {
+                    if !paint.border_brush.0.is_null() {
+                        let _ = FillRect(hdc, &client, paint.border_brush);
+                    }
+                    let inner = RECT {
+                        left: client.left + 1,
+                        top: client.top + 1,
+                        right: (client.right - 1).max(client.left),
+                        bottom: (client.bottom - 1).max(client.top),
+                    };
+                    if !paint.bg_brush.0.is_null() {
+                        let _ = FillRect(hdc, &inner, paint.bg_brush);
+                    }
                 }
 
                 let pad = scale_for_dpi(PADDING_LOGICAL, state.dpi);
@@ -471,119 +605,118 @@ unsafe extern "system" fn popup_wnd_proc(
                         thumb_w,
                         thumb_h,
                         file_size,
-                        format_label,
+                        format,
                         decode_ms,
                     } => {
                         let gap = scale_for_dpi(INFO_GAP_LOGICAL, state.dpi);
                         let info_h = scale_for_dpi(INFO_HEIGHT_LOGICAL, state.dpi);
                         let win_w = client.right - client.left;
-                        let thumb_x = ((win_w - *thumb_w) / 2).max(pad);
-                        let thumb_y = pad;
+                        let (thumb_x, thumb_y) = match state.thumb_rect {
+                            Some(r) => (r.left, r.top),
+                            None => (((win_w - *thumb_w) / 2).max(pad), pad),
+                        };
 
-                        let frame = WsRect {
+                        let frame = RECT {
                             left: thumb_x - 1,
                             top: thumb_y - 1,
                             right: thumb_x + *thumb_w + 1,
                             bottom: thumb_y + *thumb_h + 1,
                         };
-                        if let Ok(frame_brush) = WsHbrush::CreateSolidBrush(unsafe {
-                            COLORREF::from_raw(palette.border)
-                        }) {
-                            let _ = hdc.FillRect(frame, &frame_brush);
-                        }
-
-                        if let Ok(mem_dc) = hdc.CreateCompatibleDC() {
-                            // Borrow the HBITMAP without taking ownership; `PopupContent::drop` frees it.
-                            let bmp = unsafe { WsHbitmap::from_ptr(hbitmap.0) };
-                            let _bmp_guard = mem_dc.SelectObject(&bmp);
-                            // Call `windows` crate's AlphaBlend directly: winsafe 0.0.29 has an
-                            // FFI bug that passes `BLENDFUNCTION` by pointer instead of by value.
-                            let blend = BLENDFUNCTION {
-                                BlendOp: AC_SRC_OVER as u8,
-                                BlendFlags: 0,
-                                SourceConstantAlpha: 255,
-                                AlphaFormat: AC_SRC_ALPHA as u8,
-                            };
-                            // SAFETY: `hdc` and `mem_dc` are valid DCs for this paint cycle, and
-                            // `thumb_w`/`thumb_h` match the selected DIB dimensions.
-                            unsafe {
-                                let _ = AlphaBlend(
-                                    HDC(hdc.ptr()),
-                                    thumb_x,
-                                    thumb_y,
-                                    *thumb_w,
-                                    *thumb_h,
-                                    HDC(mem_dc.ptr()),
-                                    0,
-                                    0,
-                                    *thumb_w,
-                                    *thumb_h,
-                                    blend,
-                                );
+                        unsafe {
+                            if !paint.border_brush.0.is_null() {
+                                let _ = FillRect(hdc, &frame, paint.border_brush);
                             }
-                        }
 
-                        let line1 =
-                            format!("{orig_w} × {orig_h}  •  {}", format_file_size(*file_size));
-                        let line2 = format!("{format_label}  •  {decode_ms:.1} ms");
-                        let info_top = thumb_y + *thumb_h + gap;
-                        let half_h = info_h / 2;
-                        let mut r1 = WsRect {
-                            left: pad,
-                            top: info_top,
-                            right: (win_w - pad).max(pad),
-                            bottom: info_top + half_h,
-                        };
-                        let mut r2 = WsRect {
-                            left: pad,
-                            top: info_top + half_h,
-                            right: (win_w - pad).max(pad),
-                            bottom: info_top + info_h,
-                        };
-                        draw_label(
-                            &hdc,
-                            &mut r1,
-                            &line1,
-                            palette.text_primary,
-                            scale_for_dpi(12, state.dpi),
-                            co::FW::SEMIBOLD,
-                            co::DT::CENTER
-                                | co::DT::VCENTER
-                                | co::DT::SINGLELINE
-                                | co::DT::END_ELLIPSIS,
-                        );
-                        draw_label(
-                            &hdc,
-                            &mut r2,
-                            &line2,
-                            palette.text_secondary,
-                            scale_for_dpi(11, state.dpi),
-                            co::FW::NORMAL,
-                            co::DT::CENTER
-                                | co::DT::VCENTER
-                                | co::DT::SINGLELINE
-                                | co::DT::END_ELLIPSIS,
-                        );
+                            let mem_dc = CreateCompatibleDC(Some(hdc));
+                            if !mem_dc.0.is_null() {
+                                let prev_bmp = SelectObject(mem_dc, HGDIOBJ(hbitmap.0));
+                                if format.may_have_alpha() {
+                                    let blend = BLENDFUNCTION {
+                                        BlendOp: AC_SRC_OVER as u8,
+                                        BlendFlags: 0,
+                                        SourceConstantAlpha: 255,
+                                        AlphaFormat: AC_SRC_ALPHA as u8,
+                                    };
+                                    let _ = AlphaBlend(
+                                        hdc, thumb_x, thumb_y, *thumb_w, *thumb_h, mem_dc, 0, 0,
+                                        *thumb_w, *thumb_h, blend,
+                                    );
+                                } else {
+                                    let _ = BitBlt(
+                                        hdc,
+                                        thumb_x,
+                                        thumb_y,
+                                        *thumb_w,
+                                        *thumb_h,
+                                        Some(mem_dc),
+                                        0,
+                                        0,
+                                        SRCCOPY,
+                                    );
+                                }
+                                let _ = SelectObject(mem_dc, prev_bmp);
+                                let _ = DeleteDC(mem_dc);
+                            }
+
+                            let line1 =
+                                format!("{orig_w} × {orig_h}  •  {}", format_file_size(*file_size));
+                            let line2 = format!("{}  •  {decode_ms:.1} ms", format.as_str());
+                            let info_top = thumb_y + *thumb_h + gap;
+                            let half_h = info_h / 2;
+                            let mut r1 = RECT {
+                                left: pad,
+                                top: info_top,
+                                right: (win_w - pad).max(pad),
+                                bottom: info_top + half_h,
+                            };
+                            let mut r2 = RECT {
+                                left: pad,
+                                top: info_top + half_h,
+                                right: (win_w - pad).max(pad),
+                                bottom: info_top + info_h,
+                            };
+                            draw_label(
+                                hdc,
+                                &mut r1,
+                                &line1,
+                                paint.palette.text_primary,
+                                paint.font_primary,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                            );
+                            draw_label(
+                                hdc,
+                                &mut r2,
+                                &line2,
+                                paint.palette.text_secondary,
+                                paint.font_secondary,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                            );
+                        }
                     }
                     PopupContent::Failed(err) => {
-                        let mut r = WsRect {
+                        let mut r = RECT {
                             left: pad,
                             top: pad,
                             right: (client.right - pad).max(pad),
                             bottom: (client.bottom - pad).max(pad),
                         };
                         let msg = format!("Preview unavailable\n{err}");
-                        draw_label(
-                            &hdc,
-                            &mut r,
-                            &msg,
-                            palette.text_secondary,
-                            scale_for_dpi(12, state.dpi),
-                            co::FW::NORMAL,
-                            co::DT::CENTER | co::DT::VCENTER | co::DT::WORDBREAK,
-                        );
+                        unsafe {
+                            draw_label(
+                                hdc,
+                                &mut r,
+                                &msg,
+                                paint.palette.text_secondary,
+                                paint.font_primary,
+                                DT_CENTER | DT_VCENTER | DT_WORDBREAK,
+                            );
+                        }
                     }
                 }
+            }
+
+            unsafe {
+                let _ = EndPaint(hwnd, &ps);
             }
             LRESULT(0)
         }
@@ -641,14 +774,18 @@ unsafe extern "system" fn popup_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
+            // Clear the stack-state pointer before quitting the message loop.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
-fn load_content(path: &PathBuf, dpi: u32) -> PopupContent {
+fn load_content(path: &PathBuf, dpi: u32, max_dim_logical: u32) -> PopupContent {
     let limits = ResourceLimits::default();
     let file_size = match std::fs::metadata(path) {
         Ok(meta) if meta.is_file() => {
@@ -661,7 +798,7 @@ fn load_content(path: &PathBuf, dpi: u32) -> PopupContent {
         _ => return PopupContent::Failed("Cannot read file metadata".to_string()),
     };
 
-    let max_px = scale_for_dpi(preview_max_dim_logical() as i32, dpi).max(1) as u32;
+    let max_px = scale_for_dpi(max_dim_logical as i32, dpi).max(1) as u32;
     match wic::decode_thumbnail(path, max_px) {
         Ok(thumb) => match wic::bgra_to_hbitmap(thumb.thumb_w, thumb.thumb_h, &thumb.bgra) {
             Some(hbitmap) => PopupContent::Ready {
@@ -671,7 +808,7 @@ fn load_content(path: &PathBuf, dpi: u32) -> PopupContent {
                 thumb_w: thumb.thumb_w as i32,
                 thumb_h: thumb.thumb_h as i32,
                 file_size,
-                format_label: thumb.format.as_str(),
+                format: thumb.format,
                 decode_ms: thumb.decode_ms,
             },
             None => PopupContent::Failed("Could not create bitmap".to_string()),
@@ -715,9 +852,10 @@ fn run_popup_thread(
             return;
         }
 
-        let content = load_content(&path, dpi);
-        let menu_ws = unsafe { ws_hwnd(menu_hwnd) };
-        let menu_still_open = menu_ws.IsWindow() && menu_ws.IsWindowVisible();
+        let config = read_popup_config();
+        let content = load_content(&path, dpi, config.max_dim_logical);
+        let menu_still_open =
+            unsafe { IsWindow(Some(menu_hwnd)).as_bool() && IsWindowVisible(menu_hwnd).as_bool() };
         if is_cancelled(&stop, generation) || !menu_still_open {
             drop(content);
             unsafe { CoUninitialize() };
@@ -785,11 +923,12 @@ fn run_popup_thread(
         let mut state = WindowState {
             path,
             content,
+            paint: PaintResources::new(current_palette(), dpi),
             dpi,
             win_w,
             win_h,
             thumb_rect,
-            open_on_click: is_open_on_click_enabled(),
+            open_on_click: config.open_on_click,
             opened: false,
             last_menu_rect: menu_rect,
             stop: Arc::clone(&stop),
@@ -819,13 +958,21 @@ fn run_popup_thread(
         {
             let raw = hwnd.0 as isize;
             hwnd_out.store(raw, Ordering::Release);
-            let hwnd_ws = unsafe { ws_hwnd(hwnd) };
 
             // Apply Windows 11 rounded corners when supported.
-            let _ =
-                hwnd_ws.DwmSetWindowAttribute(DwmAttr::WindowCornerPreference(co::DWMWCP::ROUND));
+            let corner_pref = DWMWCP_ROUND;
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &corner_pref as *const _ as *const c_void,
+                    std::mem::size_of_val(&corner_pref) as u32,
+                );
+            }
 
-            let menu_still_open = menu_ws.IsWindow() && menu_ws.IsWindowVisible();
+            let menu_still_open = unsafe {
+                IsWindow(Some(menu_hwnd)).as_bool() && IsWindowVisible(menu_hwnd).as_bool()
+            };
             if !is_cancelled(&stop, generation) && menu_still_open {
                 ACTIVE_HWND.store(raw, Ordering::Release);
                 // Clear any stale left-button transition bit before watching for clicks.
@@ -838,12 +985,17 @@ fn run_popup_thread(
                 } else {
                     (x, y)
                 };
-                let _ = hwnd_ws.SetWindowPos(
-                    HwndPlace::Place(co::HWND_PLACE::TOPMOST),
-                    WsPoint::with(show_x, show_y),
-                    WsSize::default(),
-                    co::SWP::NOSIZE | co::SWP::NOACTIVATE | co::SWP::SHOWWINDOW,
-                );
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        show_x,
+                        show_y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
 
                 let mut msg = MSG::default();
                 while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
@@ -862,7 +1014,7 @@ fn run_popup_thread(
             hwnd_out.store(0, Ordering::Release);
         }
 
-        // `state` drops here, freeing the HBITMAP cleanly on the owning thread.
+        // `state` drops here, freeing the HBITMAP and GDI paint resources cleanly on the owning thread.
         drop(state);
         unsafe { CoUninitialize() };
     }));

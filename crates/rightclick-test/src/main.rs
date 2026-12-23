@@ -5,10 +5,14 @@
 //! without loading experimental code into Explorer.
 
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use rightclick_core::{CLSID_RIGHTCLICK_STR, ResourceLimits, inspect_file, is_supported_extension};
+use rightclick_core::{
+    CLSID_RIGHTCLICK_STR, CLSID_RIGHTCLICK_U128, ResourceLimits, inspect_file,
+    is_supported_extension,
+};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE, S_OK};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, IClassFactory,
@@ -17,14 +21,17 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Shell::{IContextMenu, IContextMenu2, IContextMenu3, IShellExtInit};
 use windows_core::{GUID, HRESULT, Interface, PCSTR, PCWSTR};
 
-const CLSID_RIGHTCLICK: GUID = GUID::from_u128(0xA7AA0327_26DA_4EB4_9AEF_E0F214BEDB55);
+const CLSID_RIGHTCLICK: GUID = GUID::from_u128(CLSID_RIGHTCLICK_U128);
 
 type DllGetClassObjectFn =
     unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
 type DllCanUnloadNowFn = unsafe extern "system" fn() -> HRESULT;
 
-fn to_wide_null(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
+fn path_to_wide_null(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 fn find_default_dll() -> Option<PathBuf> {
@@ -49,7 +56,7 @@ fn verify_com_dll(dll_path: &Path) -> Result<(), String> {
     }
 
     let result = (|| -> Result<(), String> {
-        let wide = to_wide_null(&dll_path.to_string_lossy());
+        let wide = path_to_wide_null(dll_path);
         // SAFETY: `wide` is NUL-terminated; handle is freed before exiting this closure.
         let module: HMODULE = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }
             .map_err(|e| format!("LoadLibraryW failed: {e}"))?;

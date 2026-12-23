@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 /// Stable COM CLSID string for the PikaPikaView shell extension.
 pub const CLSID_RIGHTCLICK_STR: &str = "{A7AA0327-26DA-4EB4-9AEF-E0F214BEDB55}";
 
+/// Stable COM CLSID value (`u128`) matching `CLSID_RIGHTCLICK_STR`.
+pub const CLSID_RIGHTCLICK_U128: u128 = 0xA7AA0327_26DA_4EB4_9AEF_E0F214BEDB55;
+
 /// Human-readable registration name for the COM class.
 pub const CLSID_RIGHTCLICK_NAME: &str = "PikaPikaView Shell Extension";
 
@@ -27,6 +30,9 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
 
 /// Maximum preview bounding box in logical pixels (used starting in Phase 3).
 pub const MAX_PREVIEW_DIM: u32 = 256;
+
+/// Upper bound on decoded source pixel count to protect Explorer from decompression bombs.
+pub const MAX_SOURCE_PIXELS: u64 = 100_000_000; // 100 MP
 
 /// Supported image formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +59,11 @@ impl ImageFormat {
             Self::JpegXr => "JPEG XR",
         }
     }
+
+    /// Returns `true` if the image format may contain an alpha channel.
+    pub fn may_have_alpha(self) -> bool {
+        !matches!(self, Self::Jpeg | Self::Bmp)
+    }
 }
 
 impl fmt::Display for ImageFormat {
@@ -66,6 +77,7 @@ impl fmt::Display for ImageFormat {
 pub struct ResourceLimits {
     pub max_file_bytes: u64,
     pub max_preview_dim: u32,
+    pub max_source_pixels: u64,
 }
 
 impl Default for ResourceLimits {
@@ -73,6 +85,7 @@ impl Default for ResourceLimits {
         Self {
             max_file_bytes: 256 * 1024 * 1024, // 256 MiB
             max_preview_dim: MAX_PREVIEW_DIM,
+            max_source_pixels: MAX_SOURCE_PIXELS,
         }
     }
 }
@@ -159,8 +172,9 @@ pub fn is_supported_extension(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    let lower = ext.to_ascii_lowercase();
-    SUPPORTED_EXTENSIONS.contains(&lower.as_str())
+    SUPPORTED_EXTENSIONS
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(ext))
 }
 
 /// Detects supported image formats from leading magic bytes.

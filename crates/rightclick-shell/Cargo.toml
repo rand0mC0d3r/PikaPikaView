@@ -14,14 +14,6 @@ path = "src/lib.rs"
 [dependencies]
 rightclick-core.workspace = true
 windows-core.workspace = true
-winsafe = { workspace = true, features = [
-    "advapi",
-    "dwm",
-    "gdi",
-    "kernel",
-    "shell",
-    "user",
-] }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

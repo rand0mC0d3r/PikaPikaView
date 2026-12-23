@@ -1,13 +1,13 @@
 //! Windows Imaging Component (WIC) thumbnail decoder.
 //!
 //! Keeps decoding bounded, preserves aspect ratio, and outputs premultiplied
-//! `32bppPBGRA` pixels suitable for direct GDI rendering via `AlphaBlend` or
-//! `CreateDIBSection`.
+//! `32bppPBGRA` pixels suitable for direct GDI rendering via `AlphaBlend`,
+//! `BitBlt`, or `CreateDIBSection`.
 
 use std::path::Path;
 use std::time::Instant;
 
-use rightclick_core::{ImageFormat, aspect_fit};
+use rightclick_core::{ImageFormat, MAX_SOURCE_PIXELS, aspect_fit};
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HBITMAP,
@@ -17,13 +17,13 @@ use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatGif,
     GUID_ContainerFormatIco, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
     GUID_ContainerFormatTiff, GUID_ContainerFormatWmp, GUID_WICPixelFormat32bppPBGRA,
-    IWICImagingFactory, WICBitmapInterpolationModeFant, WICDecodeMetadataCacheOnDemand,
+    IWICBitmapFrameDecode, IWICImagingFactory, WICBitmapDitherTypeNone,
+    WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows_core::{GUID, PCWSTR};
 
-/// Upper bound on decoded pixel count to protect Explorer from decompression bombs.
-const MAX_SOURCE_PIXELS: u64 = 100_000_000; // 100 MP
+use crate::path_to_wide_null;
 
 /// Decoded thumbnail pixels and metadata.
 pub struct DecodedThumbnail {
@@ -34,10 +34,6 @@ pub struct DecodedThumbnail {
     pub format: ImageFormat,
     pub bgra: Vec<u8>,
     pub decode_ms: f64,
-}
-
-fn to_wide_null(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn container_to_format(guid: GUID) -> Option<ImageFormat> {
@@ -60,15 +56,16 @@ fn container_to_format(guid: GUID) -> Option<ImageFormat> {
     }
 }
 
-/// Decodes a supported image file into a premultiplied `32bppPBGRA` thumbnail bounded
-/// by `max_dim × max_dim` physical pixels while preserving aspect ratio.
-pub fn decode_thumbnail(path: &Path, max_dim: u32) -> Result<DecodedThumbnail, String> {
-    let start = Instant::now();
-    if max_dim == 0 {
-        return Err("Invalid target thumbnail dimension".to_string());
-    }
+struct PrimaryFrame {
+    factory: IWICImagingFactory,
+    frame: IWICBitmapFrameDecode,
+    format: ImageFormat,
+    orig_w: u32,
+    orig_h: u32,
+}
 
-    let wide_path = to_wide_null(&path.to_string_lossy());
+fn open_primary_frame(path: &Path) -> Result<PrimaryFrame, String> {
+    let wide_path = path_to_wide_null(path);
 
     // SAFETY: Standard COM creation of the in-process WIC imaging factory.
     // Caller runs on a COM-initialized thread (Explorer STA).
@@ -109,26 +106,57 @@ pub fn decode_thumbnail(path: &Path, max_dim: u32) -> Result<DecodedThumbnail, S
         ));
     }
 
-    let (thumb_w, thumb_h) = aspect_fit(orig_w, orig_h, max_dim, max_dim)
+    Ok(PrimaryFrame {
+        factory,
+        frame,
+        format,
+        orig_w,
+        orig_h,
+    })
+}
+
+/// Reads an image's primary frame dimensions without scaling or decoding pixel data.
+pub fn read_image_dimensions(path: &Path) -> Result<(u32, u32), String> {
+    let primary = open_primary_frame(path)?;
+    Ok((primary.orig_w, primary.orig_h))
+}
+
+/// Decodes a supported image file into a premultiplied `32bppPBGRA` thumbnail bounded
+/// by `max_dim × max_dim` physical pixels while preserving aspect ratio.
+pub fn decode_thumbnail(path: &Path, max_dim: u32) -> Result<DecodedThumbnail, String> {
+    let start = Instant::now();
+    if max_dim == 0 {
+        return Err("Invalid target thumbnail dimension".to_string());
+    }
+
+    let primary = open_primary_frame(path)?;
+    let (thumb_w, thumb_h) = aspect_fit(primary.orig_w, primary.orig_h, max_dim, max_dim)
         .ok_or_else(|| "Could not compute thumbnail size".to_string())?;
 
     // SAFETY: Creates a WIC scaler and initializes it for the bounded target dimensions.
-    let scaler = unsafe { factory.CreateBitmapScaler() }
+    let scaler = unsafe { primary.factory.CreateBitmapScaler() }
         .map_err(|e| format!("Could not create scaler: {e}"))?;
-    unsafe { scaler.Initialize(&frame, thumb_w, thumb_h, WICBitmapInterpolationModeFant) }
-        .map_err(|e| format!("Could not scale image: {e}"))?;
+    unsafe {
+        scaler.Initialize(
+            &primary.frame,
+            thumb_w,
+            thumb_h,
+            WICBitmapInterpolationModeFant,
+        )
+    }
+    .map_err(|e| format!("Could not scale image: {e}"))?;
 
-    // SAFETY: Converts scaled pixels into premultiplied 32bpp BGRA for GDI AlphaBlend.
-    let converter = unsafe { factory.CreateFormatConverter() }
+    // SAFETY: Converts scaled pixels into premultiplied 32bpp BGRA for GDI rendering.
+    let converter = unsafe { primary.factory.CreateFormatConverter() }
         .map_err(|e| format!("Could not create format converter: {e}"))?;
     unsafe {
         converter.Initialize(
             &scaler,
             &GUID_WICPixelFormat32bppPBGRA,
-            windows::Win32::Graphics::Imaging::WICBitmapDitherTypeNone,
+            WICBitmapDitherTypeNone,
             None,
             0.0,
-            windows::Win32::Graphics::Imaging::WICBitmapPaletteTypeCustom,
+            WICBitmapPaletteTypeCustom,
         )
     }
     .map_err(|e| format!("Could not convert pixel format: {e}"))?;
@@ -145,11 +173,11 @@ pub fn decode_thumbnail(path: &Path, max_dim: u32) -> Result<DecodedThumbnail, S
 
     let decode_ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok(DecodedThumbnail {
-        orig_w,
-        orig_h,
+        orig_w: primary.orig_w,
+        orig_h: primary.orig_h,
         thumb_w,
         thumb_h,
-        format,
+        format: primary.format,
         bgra,
         decode_ms,
     })
