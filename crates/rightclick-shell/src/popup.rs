@@ -20,7 +20,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rightclick_core::{ImageFormat, MAX_PREVIEW_DIM, ResourceLimits, format_file_size};
@@ -32,9 +32,10 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, BeginPaint, BitBlt, CLIP_DEFAULT_PRECIS,
     CreateCompatibleDC, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_QUALITY, DT_CENTER,
     DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
-    EndPaint, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, FillRect, GetMonitorInfoW, HBITMAP, HBRUSH, HDC,
-    HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    EndPaint, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, FillRect, GetMonitorInfoW, HALFTONE, HBITMAP,
+    HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode,
+    SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -45,14 +46,16 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EnumThreadWindows, GWLP_USERDATA, GetClassNameW, GetClientRect, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsWindow,
-    IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_CLOSE, WM_CREATE, WM_DESTROY,
-    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CREATESTRUCTW, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, EnumThreadWindows, GWLP_USERDATA, GetClassNameW, GetClientRect, GetCursorPos,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT,
+    PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WHEEL_DELTA, WM_APP, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR, w};
 
@@ -69,6 +72,18 @@ const WATCH_INTERVAL_MS: u32 = 60;
 const POPUP_CLASS_NAME: &str = "PikaPikaViewPreviewPopupClass";
 const MIN_PREVIEW_DIM_LOGICAL: u32 = 64;
 const MAX_CONFIG_PREVIEW_DIM_LOGICAL: u32 = 1024;
+const WM_APP_ZOOM: u32 = WM_APP + 1;
+const WM_APP_SCROLL_DOWN: u32 = WM_APP + 2;
+const WM_APP_SCROLL_MOVE: u32 = WM_APP + 3;
+const WM_APP_SCROLL_UP: u32 = WM_APP + 4;
+const MIN_ZOOM: f64 = 1.0;
+const MAX_ZOOM: f64 = 32.0;
+const ZOOM_STEP: f64 = 1.25;
+const WORK_AREA_MARGIN_LOGICAL: i32 = 24;
+const SCROLLBAR_TRACK_LOGICAL: i32 = 8;
+const SCROLLBAR_GAP_LOGICAL: i32 = 3;
+const SCROLLBAR_MIN_THUMB_LOGICAL: i32 = 24;
+const MAX_DECODE_DIM_PX: u32 = 4096;
 const MENU_CLASS_UTF16: [u16; 6] = [
     b'#' as u16,
     b'3' as u16,
@@ -82,6 +97,207 @@ const MENU_CLASS_UTF16: [u16; 6] = [
 /// popup can ever be active at a time in the host process.
 static ACTIVE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Screen-space hit-test rects for the active `WH_MOUSE_LL` hook (zoom wheel + scrollbar capture).
+static HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
+static HOOK_SCROLL_DRAGGING: AtomicBool = AtomicBool::new(false);
+static HOOK_THUMB_LEFT: AtomicI32 = AtomicI32::new(0);
+static HOOK_THUMB_TOP: AtomicI32 = AtomicI32::new(0);
+static HOOK_THUMB_RIGHT: AtomicI32 = AtomicI32::new(0);
+static HOOK_THUMB_BOTTOM: AtomicI32 = AtomicI32::new(0);
+static HOOK_VSCROLL_LEFT: AtomicI32 = AtomicI32::new(0);
+static HOOK_VSCROLL_TOP: AtomicI32 = AtomicI32::new(0);
+static HOOK_VSCROLL_RIGHT: AtomicI32 = AtomicI32::new(0);
+static HOOK_VSCROLL_BOTTOM: AtomicI32 = AtomicI32::new(0);
+static HOOK_HSCROLL_LEFT: AtomicI32 = AtomicI32::new(0);
+static HOOK_HSCROLL_TOP: AtomicI32 = AtomicI32::new(0);
+static HOOK_HSCROLL_RIGHT: AtomicI32 = AtomicI32::new(0);
+static HOOK_HSCROLL_BOTTOM: AtomicI32 = AtomicI32::new(0);
+
+#[inline]
+fn store_hook_rect(
+    win_rect: Option<&RECT>,
+    rect: Option<RECT>,
+    left: &AtomicI32,
+    top: &AtomicI32,
+    right: &AtomicI32,
+    bottom: &AtomicI32,
+) {
+    if let (Some(wr), Some(r)) = (win_rect, rect) {
+        left.store(wr.left + r.left, Ordering::Relaxed);
+        top.store(wr.top + r.top, Ordering::Relaxed);
+        right.store(wr.left + r.right, Ordering::Relaxed);
+        bottom.store(wr.top + r.bottom, Ordering::Relaxed);
+    } else {
+        left.store(0, Ordering::Relaxed);
+        top.store(0, Ordering::Relaxed);
+        right.store(0, Ordering::Relaxed);
+        bottom.store(0, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn pt_in_hook_rect(
+    x: i32,
+    y: i32,
+    left: &AtomicI32,
+    top: &AtomicI32,
+    right: &AtomicI32,
+    bottom: &AtomicI32,
+) -> bool {
+    let l = left.load(Ordering::Relaxed);
+    let r = right.load(Ordering::Relaxed);
+    if r <= l {
+        return false;
+    }
+    let t = top.load(Ordering::Relaxed);
+    let b = bottom.load(Ordering::Relaxed);
+    x >= l && x < r && y >= t && y < b
+}
+
+fn update_hook_rects(hwnd: HWND, state: &WindowState) {
+    let mut win_rect = RECT::default();
+    // SAFETY: Valid HWND and stack `RECT`.
+    let wr = unsafe { GetWindowRect(hwnd, &mut win_rect) }
+        .ok()
+        .map(|()| win_rect);
+    store_hook_rect(
+        wr.as_ref(),
+        state.thumb_rect,
+        &HOOK_THUMB_LEFT,
+        &HOOK_THUMB_TOP,
+        &HOOK_THUMB_RIGHT,
+        &HOOK_THUMB_BOTTOM,
+    );
+    store_hook_rect(
+        wr.as_ref(),
+        state.vscroll_rect,
+        &HOOK_VSCROLL_LEFT,
+        &HOOK_VSCROLL_TOP,
+        &HOOK_VSCROLL_RIGHT,
+        &HOOK_VSCROLL_BOTTOM,
+    );
+    store_hook_rect(
+        wr.as_ref(),
+        state.hscroll_rect,
+        &HOOK_HSCROLL_LEFT,
+        &HOOK_HSCROLL_TOP,
+        &HOOK_HSCROLL_RIGHT,
+        &HOOK_HSCROLL_BOTTOM,
+    );
+}
+
+unsafe extern "system" fn mouse_ll_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let hwnd_raw = HOOK_HWND.load(Ordering::Acquire);
+        if hwnd_raw != 0 {
+            let msg = wparam.0 as u32;
+            // SAFETY: For `WH_MOUSE_LL` with `code >= 0`, `lparam` points to `MSLLHOOKSTRUCT`.
+            let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+            let target = Some(HWND(hwnd_raw as *mut c_void));
+
+            match msg {
+                WM_MOUSEWHEEL => {
+                    if pt_in_hook_rect(
+                        info.pt.x,
+                        info.pt.y,
+                        &HOOK_THUMB_LEFT,
+                        &HOOK_THUMB_TOP,
+                        &HOOK_THUMB_RIGHT,
+                        &HOOK_THUMB_BOTTOM,
+                    ) {
+                        let delta = ((info.mouseData >> 16) as i16) as isize;
+                        if delta != 0 {
+                            // SAFETY: `PostMessageW` is thread-safe and non-blocking inside a hook.
+                            unsafe {
+                                let _ = PostMessageW(
+                                    target,
+                                    WM_APP_ZOOM,
+                                    WPARAM(delta as usize),
+                                    LPARAM(0),
+                                );
+                            }
+                            return LRESULT(1);
+                        }
+                    }
+                }
+                WM_LBUTTONDOWN => {
+                    let over_sb = pt_in_hook_rect(
+                        info.pt.x,
+                        info.pt.y,
+                        &HOOK_VSCROLL_LEFT,
+                        &HOOK_VSCROLL_TOP,
+                        &HOOK_VSCROLL_RIGHT,
+                        &HOOK_VSCROLL_BOTTOM,
+                    ) || pt_in_hook_rect(
+                        info.pt.x,
+                        info.pt.y,
+                        &HOOK_HSCROLL_LEFT,
+                        &HOOK_HSCROLL_TOP,
+                        &HOOK_HSCROLL_RIGHT,
+                        &HOOK_HSCROLL_BOTTOM,
+                    );
+                    if over_sb {
+                        HOOK_SCROLL_DRAGGING.store(true, Ordering::Release);
+                        // Consume the click so Explorer's `#32768` menu stays open!
+                        // SAFETY: `PostMessageW` is thread-safe and non-blocking inside a hook.
+                        unsafe {
+                            let _ = PostMessageW(
+                                target,
+                                WM_APP_SCROLL_DOWN,
+                                WPARAM(info.pt.x as isize as usize),
+                                LPARAM(info.pt.y as isize),
+                            );
+                        }
+                        return LRESULT(1);
+                    }
+                }
+                WM_MOUSEMOVE => {
+                    if HOOK_SCROLL_DRAGGING.load(Ordering::Acquire) {
+                        // SAFETY: `PostMessageW` is thread-safe and non-blocking inside a hook.
+                        // Intentionally forward to `CallNextHookEx` so the OS cursor moves freely.
+                        unsafe {
+                            let _ = PostMessageW(
+                                target,
+                                WM_APP_SCROLL_MOVE,
+                                WPARAM(info.pt.x as isize as usize),
+                                LPARAM(info.pt.y as isize),
+                            );
+                        }
+                    }
+                }
+                WM_LBUTTONUP => {
+                    let was_dragging = HOOK_SCROLL_DRAGGING.swap(false, Ordering::AcqRel);
+                    let over_sb = pt_in_hook_rect(
+                        info.pt.x,
+                        info.pt.y,
+                        &HOOK_VSCROLL_LEFT,
+                        &HOOK_VSCROLL_TOP,
+                        &HOOK_VSCROLL_RIGHT,
+                        &HOOK_VSCROLL_BOTTOM,
+                    ) || pt_in_hook_rect(
+                        info.pt.x,
+                        info.pt.y,
+                        &HOOK_HSCROLL_LEFT,
+                        &HOOK_HSCROLL_TOP,
+                        &HOOK_HSCROLL_RIGHT,
+                        &HOOK_HSCROLL_BOTTOM,
+                    );
+                    if was_dragging || over_sb {
+                        // SAFETY: `PostMessageW` is thread-safe and non-blocking inside a hook.
+                        unsafe {
+                            let _ = PostMessageW(target, WM_APP_SCROLL_UP, WPARAM(0), LPARAM(0));
+                        }
+                        return LRESULT(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // SAFETY: Pass unhandled events along the hook chain.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
 
 #[inline]
 fn is_cancelled(stop: &AtomicBool, generation: u64) -> bool {
@@ -157,6 +373,7 @@ struct PaintResources {
     palette: Palette,
     bg_brush: HBRUSH,
     border_brush: HBRUSH,
+    thumb_brush: HBRUSH,
     font_primary: HFONT,
     font_secondary: HFONT,
 }
@@ -169,6 +386,7 @@ impl PaintResources {
         unsafe {
             let bg_brush = CreateSolidBrush(COLORREF(palette.bg));
             let border_brush = CreateSolidBrush(COLORREF(palette.border));
+            let thumb_brush = CreateSolidBrush(COLORREF(palette.text_secondary));
             let font_primary = CreateFontW(
                 -primary_h,
                 0,
@@ -205,6 +423,7 @@ impl PaintResources {
                 palette,
                 bg_brush,
                 border_brush,
+                thumb_brush,
                 font_primary,
                 font_secondary,
             }
@@ -222,6 +441,9 @@ impl Drop for PaintResources {
             if !self.border_brush.0.is_null() {
                 let _ = DeleteObject(HGDIOBJ(self.border_brush.0));
             }
+            if !self.thumb_brush.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.thumb_brush.0));
+            }
             if !self.font_primary.0.is_null() {
                 let _ = DeleteObject(HGDIOBJ(self.font_primary.0));
             }
@@ -237,6 +459,10 @@ enum PopupContent {
         hbitmap: HBITMAP,
         orig_w: u32,
         orig_h: u32,
+        bmp_w: i32,
+        bmp_h: i32,
+        base_thumb_w: i32,
+        base_thumb_h: i32,
         thumb_w: i32,
         thumb_h: i32,
         file_size: u64,
@@ -260,6 +486,12 @@ impl Drop for PopupContent {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ScrollDrag {
+    Vertical { grab_offset: i32 },
+    Horizontal { grab_offset: i32 },
+}
+
 struct WindowState {
     path: PathBuf,
     content: PopupContent,
@@ -267,6 +499,16 @@ struct WindowState {
     dpi: u32,
     win_w: i32,
     win_h: i32,
+    view_w: i32,
+    view_h: i32,
+    scroll_x: i32,
+    scroll_y: i32,
+    vscroll_rect: Option<RECT>,
+    hscroll_rect: Option<RECT>,
+    vscroll_thumb: Option<RECT>,
+    hscroll_thumb: Option<RECT>,
+    drag: Option<ScrollDrag>,
+    zoom: f64,
     thumb_rect: Option<RECT>,
     open_on_click: bool,
     opened: bool,
@@ -276,24 +518,149 @@ struct WindowState {
     menu_hwnd: HWND,
 }
 
-fn point_in_thumb_screen(hwnd: HWND, thumb_rect: Option<RECT>) -> bool {
-    let Some(r) = thumb_rect else {
-        return false;
-    };
+fn client_cursor_pos(hwnd: HWND) -> Option<(i32, i32)> {
     let mut win_rect = RECT::default();
     let mut pt = POINT::default();
     // SAFETY: Standard Win32 screen-coordinate queries into stack structs.
     let ok = unsafe { GetWindowRect(hwnd, &mut win_rect).is_ok() && GetCursorPos(&mut pt).is_ok() };
-    if !ok {
-        return false;
+    if ok {
+        Some((pt.x - win_rect.left, pt.y - win_rect.top))
+    } else {
+        None
     }
-    let sx = pt.x - win_rect.left;
-    let sy = pt.y - win_rect.top;
-    sx >= r.left && sx < r.right && sy >= r.top && sy < r.bottom
+}
+
+#[inline]
+fn pt_in_rect(x: i32, y: i32, r: RECT) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn point_in_thumb_screen(hwnd: HWND, thumb_rect: Option<RECT>) -> bool {
+    let (Some(r), Some((sx, sy))) = (thumb_rect, client_cursor_pos(hwnd)) else {
+        return false;
+    };
+    pt_in_rect(sx, sy, r)
+}
+
+fn thumb_span_and_pos(
+    track_start: i32,
+    track_len: i32,
+    view_len: i32,
+    content_len: i32,
+    scroll: i32,
+    min_thumb: i32,
+) -> (i32, i32) {
+    if track_len <= 0 || content_len <= view_len || view_len <= 0 {
+        return (track_start, track_len.max(0));
+    }
+    let ratio = view_len as f64 / content_len as f64;
+    let thumb_len =
+        ((track_len as f64 * ratio).round() as i32).clamp(min_thumb.min(track_len), track_len);
+    let max_scroll = (content_len - view_len).max(1);
+    let travel = (track_len - thumb_len).max(0);
+    let pos = track_start
+        + ((scroll.clamp(0, max_scroll) as f64 * travel as f64) / max_scroll as f64).round() as i32;
+    (pos, thumb_len)
+}
+
+fn update_scrollbar_thumbs(state: &mut WindowState) {
+    let PopupContent::Ready {
+        thumb_w, thumb_h, ..
+    } = &state.content
+    else {
+        state.vscroll_thumb = None;
+        state.hscroll_thumb = None;
+        return;
+    };
+    let min_thumb = scale_for_dpi(SCROLLBAR_MIN_THUMB_LOGICAL, state.dpi);
+    state.vscroll_thumb = state.vscroll_rect.map(|tr| {
+        let (pos, len) = thumb_span_and_pos(
+            tr.top,
+            tr.bottom - tr.top,
+            state.view_h,
+            *thumb_h,
+            state.scroll_y,
+            min_thumb,
+        );
+        RECT {
+            left: tr.left,
+            top: pos,
+            right: tr.right,
+            bottom: pos + len,
+        }
+    });
+    state.hscroll_thumb = state.hscroll_rect.map(|tr| {
+        let (pos, len) = thumb_span_and_pos(
+            tr.left,
+            tr.right - tr.left,
+            state.view_w,
+            *thumb_w,
+            state.scroll_x,
+            min_thumb,
+        );
+        RECT {
+            left: pos,
+            top: tr.top,
+            right: pos + len,
+            bottom: tr.bottom,
+        }
+    });
+}
+
+fn apply_scroll_drag(hwnd: HWND, state: &mut WindowState, cx: i32, cy: i32) {
+    let (scaled_w, scaled_h) = match &state.content {
+        PopupContent::Ready {
+            thumb_w, thumb_h, ..
+        } => (*thumb_w, *thumb_h),
+        PopupContent::Failed(_) => return,
+    };
+
+    let Some(drag) = state.drag else {
+        return;
+    };
+
+    let mut changed = false;
+    match drag {
+        ScrollDrag::Vertical { grab_offset } => {
+            if let (Some(tr), Some(th)) = (state.vscroll_rect, state.vscroll_thumb) {
+                let max_scroll = (scaled_h - state.view_h).max(0);
+                let travel = ((tr.bottom - tr.top) - (th.bottom - th.top)).max(1);
+                let pos = (cy - grab_offset - tr.top).clamp(0, travel);
+                let next_y = ((pos as f64 * max_scroll as f64) / travel as f64).round() as i32;
+                if next_y != state.scroll_y {
+                    state.scroll_y = next_y;
+                    changed = true;
+                }
+            }
+        }
+        ScrollDrag::Horizontal { grab_offset } => {
+            if let (Some(tr), Some(th)) = (state.hscroll_rect, state.hscroll_thumb) {
+                let max_scroll = (scaled_w - state.view_w).max(0);
+                let travel = ((tr.right - tr.left) - (th.right - th.left)).max(1);
+                let pos = (cx - grab_offset - tr.left).clamp(0, travel);
+                let next_x = ((pos as f64 * max_scroll as f64) / travel as f64).round() as i32;
+                if next_x != state.scroll_x {
+                    state.scroll_x = next_x;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if changed {
+        update_scrollbar_thumbs(state);
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
 }
 
 fn maybe_open_on_lbutton_click(hwnd: HWND, state: &mut WindowState) -> bool {
-    if !state.open_on_click || state.opened {
+    if !state.open_on_click
+        || state.opened
+        || state.drag.is_some()
+        || HOOK_SCROLL_DRAGGING.load(Ordering::Acquire)
+    {
         return false;
     }
     let lbutton_state = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) };
@@ -435,15 +802,14 @@ fn find_menu_window(thread_id: u32) -> Option<HWND> {
     found
 }
 
-fn compute_popup_rect_from_rect(menu_rect: &RECT, win_w: i32, win_h: i32, dpi: u32) -> (i32, i32) {
-    let gap = scale_for_dpi(GAP_TO_MENU_LOGICAL, dpi);
+fn monitor_work_area(menu_rect: &RECT) -> RECT {
     // SAFETY: Valid rect reference and stack `MONITORINFO`.
     let monitor = unsafe { MonitorFromRect(menu_rect, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    let work = if unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() } {
+    if unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() } {
         mi.rcWork
     } else {
         RECT {
@@ -452,7 +818,12 @@ fn compute_popup_rect_from_rect(menu_rect: &RECT, win_w: i32, win_h: i32, dpi: u
             right: 1920,
             bottom: 1080,
         }
-    };
+    }
+}
+
+fn compute_popup_rect_from_rect(menu_rect: &RECT, win_w: i32, win_h: i32, dpi: u32) -> (i32, i32) {
+    let gap = scale_for_dpi(GAP_TO_MENU_LOGICAL, dpi);
+    let work = monitor_work_area(menu_rect);
 
     let x = if menu_rect.right + gap + win_w <= work.right {
         menu_rect.right + gap
@@ -465,6 +836,200 @@ fn compute_popup_rect_from_rect(menu_rect: &RECT, win_w: i32, win_h: i32, dpi: u
     let max_y = (work.bottom - win_h).max(work.top);
     let y = menu_rect.top.clamp(work.top, max_y);
     (x, y)
+}
+
+fn apply_zoom(hwnd: HWND, state: &mut WindowState, wheel_delta: i32) {
+    let (orig_w, orig_h, bmp_w, bmp_h, base_thumb_w, base_thumb_h, old_scaled_w, old_scaled_h) =
+        match &state.content {
+            PopupContent::Ready {
+                orig_w,
+                orig_h,
+                bmp_w,
+                bmp_h,
+                base_thumb_w,
+                base_thumb_h,
+                thumb_w,
+                thumb_h,
+                ..
+            } => (
+                *orig_w,
+                *orig_h,
+                *bmp_w,
+                *bmp_h,
+                *base_thumb_w,
+                *base_thumb_h,
+                *thumb_w,
+                *thumb_h,
+            ),
+            PopupContent::Failed(_) => return,
+        };
+
+    if base_thumb_w <= 0 || base_thumb_h <= 0 {
+        return;
+    }
+
+    let steps = wheel_delta as f64 / WHEEL_DELTA as f64;
+    let mut next_zoom = (state.zoom * ZOOM_STEP.powf(steps)).clamp(MIN_ZOOM, MAX_ZOOM);
+    if (next_zoom - MIN_ZOOM).abs() < 0.02 {
+        next_zoom = MIN_ZOOM;
+    }
+
+    let new_scaled_w = (base_thumb_w as f64 * next_zoom).round().max(1.0) as i32;
+    let new_scaled_h = (base_thumb_h as f64 * next_zoom).round().max(1.0) as i32;
+    if new_scaled_w == old_scaled_w && new_scaled_h == old_scaled_h {
+        state.zoom = next_zoom;
+        return;
+    }
+
+    // Preserve the viewport's normalized center point when zooming.
+    let center_u = if old_scaled_w > 0 {
+        (state.scroll_x as f64 + state.view_w as f64 * 0.5) / old_scaled_w as f64
+    } else {
+        0.5
+    };
+    let center_v = if old_scaled_h > 0 {
+        (state.scroll_y as f64 + state.view_h as f64 * 0.5) / old_scaled_h as f64
+    } else {
+        0.5
+    };
+
+    // Re-decode at higher resolution when zooming past the cached bitmap so details stay crisp.
+    let max_native = orig_w.max(orig_h).min(MAX_DECODE_DIM_PX);
+    let needs_higher_res = (new_scaled_w > bmp_w || new_scaled_h > bmp_h)
+        && ((bmp_w as u32) < max_native && (bmp_h as u32) < max_native);
+    let redecoded = if needs_higher_res {
+        let target_max = (new_scaled_w.max(new_scaled_h) as u32).min(max_native);
+        wic::decode_thumbnail(&state.path, target_max)
+            .ok()
+            .and_then(|thumb| {
+                let bmp = wic::bgra_to_hbitmap(thumb.thumb_w, thumb.thumb_h, &thumb.bgra)?;
+                Some((
+                    bmp,
+                    thumb.thumb_w as i32,
+                    thumb.thumb_h as i32,
+                    thumb.decode_ms,
+                ))
+            })
+    } else {
+        None
+    };
+
+    if let PopupContent::Ready {
+        hbitmap,
+        bmp_w,
+        bmp_h,
+        thumb_w,
+        thumb_h,
+        decode_ms,
+        ..
+    } = &mut state.content
+    {
+        if let Some((new_bmp, new_bw, new_bh, new_ms)) = redecoded {
+            if !hbitmap.0.is_null() {
+                // SAFETY: Replaces the old DIB owned by this popup.
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+                }
+            }
+            *hbitmap = new_bmp;
+            *bmp_w = new_bw;
+            *bmp_h = new_bh;
+            *decode_ms = new_ms;
+        }
+        *thumb_w = new_scaled_w;
+        *thumb_h = new_scaled_h;
+    }
+
+    let pad = scale_for_dpi(PADDING_LOGICAL, state.dpi);
+    let gap = scale_for_dpi(INFO_GAP_LOGICAL, state.dpi);
+    let info_h = scale_for_dpi(INFO_HEIGHT_LOGICAL, state.dpi);
+    let min_w = scale_for_dpi(MIN_PANEL_WIDTH_LOGICAL, state.dpi);
+    let margin = scale_for_dpi(WORK_AREA_MARGIN_LOGICAL, state.dpi);
+    let sb_track = scale_for_dpi(SCROLLBAR_TRACK_LOGICAL, state.dpi);
+    let sb_gap = scale_for_dpi(SCROLLBAR_GAP_LOGICAL, state.dpi);
+    let sb_reserve = sb_track + sb_gap;
+
+    let work = monitor_work_area(&state.last_menu_rect);
+    let max_popup_h = ((work.bottom - work.top) / 2).max(base_thumb_h + pad * 2 + gap + info_h);
+    let max_inner_w = ((work.right - work.left) - margin - pad * 2).max(base_thumb_w);
+    let max_inner_h = (max_popup_h - pad * 2 - gap - info_h).max(base_thumb_h);
+
+    let mut need_h = new_scaled_w > max_inner_w;
+    let mut need_v = new_scaled_h > max_inner_h;
+    // Account for scrollbar thickness reducing the opposing viewport dimension.
+    for _ in 0..2 {
+        let avail_w = max_inner_w - if need_v { sb_reserve } else { 0 };
+        let avail_h = max_inner_h - if need_h { sb_reserve } else { 0 };
+        need_h = new_scaled_w > avail_w;
+        need_v = new_scaled_h > avail_h;
+    }
+
+    let avail_w = (max_inner_w - if need_v { sb_reserve } else { 0 }).max(1);
+    let avail_h = (max_inner_h - if need_h { sb_reserve } else { 0 }).max(1);
+    let view_w = new_scaled_w.min(avail_w);
+    let view_h = new_scaled_h.min(avail_h);
+
+    let sb_v = if need_v { sb_reserve } else { 0 };
+    let sb_h = if need_h { sb_reserve } else { 0 };
+    let win_w = (view_w + sb_v + pad * 2).max(min_w);
+    let win_h = view_h + sb_h + pad * 2 + gap + info_h;
+    let thumb_x = ((win_w - (view_w + sb_v)) / 2).max(pad);
+    let thumb_y = pad;
+
+    let max_scroll_x = (new_scaled_w - view_w).max(0);
+    let max_scroll_y = (new_scaled_h - view_h).max(0);
+    state.scroll_x = (center_u * new_scaled_w as f64 - view_w as f64 * 0.5)
+        .round()
+        .clamp(0.0, max_scroll_x as f64) as i32;
+    state.scroll_y = (center_v * new_scaled_h as f64 - view_h as f64 * 0.5)
+        .round()
+        .clamp(0.0, max_scroll_y as f64) as i32;
+
+    state.zoom = next_zoom;
+    state.win_w = win_w;
+    state.win_h = win_h;
+    state.view_w = view_w;
+    state.view_h = view_h;
+    state.thumb_rect = Some(RECT {
+        left: thumb_x,
+        top: thumb_y,
+        right: thumb_x + view_w,
+        bottom: thumb_y + view_h,
+    });
+    state.vscroll_rect = if need_v {
+        Some(RECT {
+            left: thumb_x + view_w + sb_gap,
+            top: thumb_y,
+            right: thumb_x + view_w + sb_gap + sb_track,
+            bottom: thumb_y + view_h,
+        })
+    } else {
+        None
+    };
+    state.hscroll_rect = if need_h {
+        Some(RECT {
+            left: thumb_x,
+            top: thumb_y + view_h + sb_gap,
+            right: thumb_x + view_w,
+            bottom: thumb_y + view_h + sb_gap + sb_track,
+        })
+    } else {
+        None
+    };
+    update_scrollbar_thumbs(state);
+
+    if let Some(latest_rect) = read_menu_rect(state.menu_hwnd) {
+        state.last_menu_rect = latest_rect;
+    }
+    let (x, y) = compute_popup_rect_from_rect(&state.last_menu_rect, win_w, win_h, state.dpi);
+    // SAFETY: Standard resize/reposition and repaint of the popup window on its owning thread.
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, win_w, win_h, SWP_NOACTIVATE);
+    }
+    update_hook_rects(hwnd, state);
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
 }
 
 fn read_menu_rect(menu_hwnd: HWND) -> Option<RECT> {
@@ -523,9 +1088,11 @@ unsafe extern "system" fn popup_wnd_proc(
             let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
             if !state_ptr.is_null() {
                 let state = unsafe { &mut *state_ptr };
-                // Detect left-clicks over the preview image even when Explorer's
-                // `#32768` menu loop holds mouse capture and swallows WM_LBUTTONDOWN.
-                if maybe_open_on_lbutton_click(hwnd, state) {
+                // Do NOT cancel `state.drag` via `GetAsyncKeyState(VK_LBUTTON)` here:
+                // because `mouse_ll_hook_proc` swallows `WM_LBUTTONDOWN` to keep Explorer's
+                // `#32768` menu open, Windows does not mark `VK_LBUTTON` as down in async state.
+                // Dragging ends cleanly on `WM_APP_SCROLL_UP`.
+                if state.drag.is_none() && maybe_open_on_lbutton_click(hwnd, state) {
                     unsafe {
                         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
@@ -561,6 +1128,89 @@ unsafe extern "system" fn popup_wnd_proc(
                             SWP_NOSIZE | SWP_NOACTIVATE,
                         );
                     }
+                    update_hook_rects(hwnd, state);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_APP_ZOOM => {
+            let delta = wparam.0 as isize as i32;
+            let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+            if !state_ptr.is_null() && delta != 0 {
+                let state = unsafe { &mut *state_ptr };
+                apply_zoom(hwnd, state, delta);
+            }
+            LRESULT(0)
+        }
+        WM_APP_SCROLL_DOWN => {
+            let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+            if !state_ptr.is_null() {
+                let state = unsafe { &mut *state_ptr };
+                let sx = wparam.0 as isize as i32;
+                let sy = lparam.0 as i32;
+                let mut win_rect = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_ok() {
+                    let cx = sx - win_rect.left;
+                    let cy = sy - win_rect.top;
+                    if let Some(vr) = state.vscroll_rect
+                        && pt_in_rect(cx, cy, vr)
+                    {
+                        let thumb = state.vscroll_thumb.unwrap_or(vr);
+                        let grab = if pt_in_rect(cx, cy, thumb) {
+                            cy - thumb.top
+                        } else {
+                            (thumb.bottom - thumb.top) / 2
+                        };
+                        state.drag = Some(ScrollDrag::Vertical { grab_offset: grab });
+                        apply_scroll_drag(hwnd, state, cx, cy);
+                    } else if let Some(hr) = state.hscroll_rect
+                        && pt_in_rect(cx, cy, hr)
+                    {
+                        let thumb = state.hscroll_thumb.unwrap_or(hr);
+                        let grab = if pt_in_rect(cx, cy, thumb) {
+                            cx - thumb.left
+                        } else {
+                            (thumb.right - thumb.left) / 2
+                        };
+                        state.drag = Some(ScrollDrag::Horizontal { grab_offset: grab });
+                        apply_scroll_drag(hwnd, state, cx, cy);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_SCROLL_MOVE => {
+            let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+            if !state_ptr.is_null() {
+                let state = unsafe { &mut *state_ptr };
+                if state.drag.is_some() {
+                    let sx = wparam.0 as isize as i32;
+                    let sy = lparam.0 as i32;
+                    let mut win_rect = RECT::default();
+                    if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_ok() {
+                        apply_scroll_drag(hwnd, state, sx - win_rect.left, sy - win_rect.top);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_SCROLL_UP => {
+            let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+            if !state_ptr.is_null() {
+                let state = unsafe { &mut *state_ptr };
+                state.drag = None;
+            }
+            HOOK_SCROLL_DRAGGING.store(false, Ordering::Release);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as i32;
+            let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+            if !state_ptr.is_null() && delta != 0 {
+                let state = unsafe { &mut *state_ptr };
+                if point_in_thumb_screen(hwnd, state.thumb_rect) {
+                    apply_zoom(hwnd, state, delta);
                 }
             }
             LRESULT(0)
@@ -602,26 +1252,52 @@ unsafe extern "system" fn popup_wnd_proc(
                         hbitmap,
                         orig_w,
                         orig_h,
+                        bmp_w,
+                        bmp_h,
                         thumb_w,
                         thumb_h,
                         file_size,
                         format,
                         decode_ms,
+                        ..
                     } => {
                         let gap = scale_for_dpi(INFO_GAP_LOGICAL, state.dpi);
                         let info_h = scale_for_dpi(INFO_HEIGHT_LOGICAL, state.dpi);
                         let win_w = client.right - client.left;
+                        let view_w = state.view_w.max(1);
+                        let view_h = state.view_h.max(1);
                         let (thumb_x, thumb_y) = match state.thumb_rect {
                             Some(r) => (r.left, r.top),
-                            None => (((win_w - *thumb_w) / 2).max(pad), pad),
+                            None => (((win_w - view_w) / 2).max(pad), pad),
                         };
 
                         let frame = RECT {
                             left: thumb_x - 1,
                             top: thumb_y - 1,
-                            right: thumb_x + *thumb_w + 1,
-                            bottom: thumb_y + *thumb_h + 1,
+                            right: thumb_x + view_w + 1,
+                            bottom: thumb_y + view_h + 1,
                         };
+                        let scaled_w = (*thumb_w).max(1);
+                        let scaled_h = (*thumb_h).max(1);
+                        let src_x = ((state.scroll_x as f64 * *bmp_w as f64) / scaled_w as f64)
+                            .round()
+                            .clamp(0.0, (*bmp_w - 1).max(0) as f64)
+                            as i32;
+                        let src_y = ((state.scroll_y as f64 * *bmp_h as f64) / scaled_h as f64)
+                            .round()
+                            .clamp(0.0, (*bmp_h - 1).max(0) as f64)
+                            as i32;
+                        let src_w = ((view_w as f64 * *bmp_w as f64) / scaled_w as f64)
+                            .round()
+                            .max(1.0)
+                            .min((*bmp_w - src_x).max(1) as f64)
+                            as i32;
+                        let src_h = ((view_h as f64 * *bmp_h as f64) / scaled_h as f64)
+                            .round()
+                            .max(1.0)
+                            .min((*bmp_h - src_y).max(1) as f64)
+                            as i32;
+
                         unsafe {
                             if !paint.border_brush.0.is_null() {
                                 let _ = FillRect(hdc, &frame, paint.border_brush);
@@ -638,19 +1314,35 @@ unsafe extern "system" fn popup_wnd_proc(
                                         AlphaFormat: AC_SRC_ALPHA as u8,
                                     };
                                     let _ = AlphaBlend(
-                                        hdc, thumb_x, thumb_y, *thumb_w, *thumb_h, mem_dc, 0, 0,
-                                        *thumb_w, *thumb_h, blend,
+                                        hdc, thumb_x, thumb_y, view_w, view_h, mem_dc, src_x,
+                                        src_y, src_w, src_h, blend,
                                     );
-                                } else {
+                                } else if src_w == view_w && src_h == view_h {
                                     let _ = BitBlt(
                                         hdc,
                                         thumb_x,
                                         thumb_y,
-                                        *thumb_w,
-                                        *thumb_h,
+                                        view_w,
+                                        view_h,
                                         Some(mem_dc),
-                                        0,
-                                        0,
+                                        src_x,
+                                        src_y,
+                                        SRCCOPY,
+                                    );
+                                } else {
+                                    let _ = SetStretchBltMode(hdc, HALFTONE);
+                                    let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                                    let _ = StretchBlt(
+                                        hdc,
+                                        thumb_x,
+                                        thumb_y,
+                                        view_w,
+                                        view_h,
+                                        Some(mem_dc),
+                                        src_x,
+                                        src_y,
+                                        src_w,
+                                        src_h,
                                         SRCCOPY,
                                     );
                                 }
@@ -658,10 +1350,40 @@ unsafe extern "system" fn popup_wnd_proc(
                                 let _ = DeleteDC(mem_dc);
                             }
 
+                            if let Some(vr) = state.vscroll_rect
+                                && !paint.border_brush.0.is_null()
+                            {
+                                let _ = FillRect(hdc, &vr, paint.border_brush);
+                            }
+                            if let Some(vt) = state.vscroll_thumb
+                                && !paint.thumb_brush.0.is_null()
+                            {
+                                let _ = FillRect(hdc, &vt, paint.thumb_brush);
+                            }
+                            if let Some(hr) = state.hscroll_rect
+                                && !paint.border_brush.0.is_null()
+                            {
+                                let _ = FillRect(hdc, &hr, paint.border_brush);
+                            }
+                            if let Some(ht) = state.hscroll_thumb
+                                && !paint.thumb_brush.0.is_null()
+                            {
+                                let _ = FillRect(hdc, &ht, paint.thumb_brush);
+                            }
+
                             let line1 =
                                 format!("{orig_w} × {orig_h}  •  {}", format_file_size(*file_size));
-                            let line2 = format!("{}  •  {decode_ms:.1} ms", format.as_str());
-                            let info_top = thumb_y + *thumb_h + gap;
+                            let line2 = if state.zoom > 1.005 {
+                                let pct = (state.zoom * 100.0).round() as u32;
+                                format!("{}  •  {decode_ms:.1} ms  •  {pct}%", format.as_str())
+                            } else {
+                                format!("{}  •  {decode_ms:.1} ms", format.as_str())
+                            };
+                            let info_top = state
+                                .hscroll_rect
+                                .map(|r| r.bottom)
+                                .unwrap_or(thumb_y + view_h)
+                                + gap;
                             let half_h = info_h / 2;
                             let mut r1 = RECT {
                                 left: pad,
@@ -805,6 +1527,10 @@ fn load_content(path: &PathBuf, dpi: u32, max_dim_logical: u32) -> PopupContent 
                 hbitmap,
                 orig_w: thumb.orig_w,
                 orig_h: thumb.orig_h,
+                bmp_w: thumb.thumb_w as i32,
+                bmp_h: thumb.thumb_h as i32,
+                base_thumb_w: thumb.thumb_w as i32,
+                base_thumb_h: thumb.thumb_h as i32,
                 thumb_w: thumb.thumb_w as i32,
                 thumb_h: thumb.thumb_h as i32,
                 file_size,
@@ -904,20 +1630,24 @@ fn run_popup_thread(
             let _ = RegisterClassW(&wc);
         }
 
-        let thumb_rect = match &content {
+        let (thumb_rect, view_w, view_h) = match &content {
             PopupContent::Ready {
                 thumb_w, thumb_h, ..
             } => {
                 let thumb_x = ((win_w - *thumb_w) / 2).max(pad);
                 let thumb_y = pad;
-                Some(RECT {
-                    left: thumb_x,
-                    top: thumb_y,
-                    right: thumb_x + *thumb_w,
-                    bottom: thumb_y + *thumb_h,
-                })
+                (
+                    Some(RECT {
+                        left: thumb_x,
+                        top: thumb_y,
+                        right: thumb_x + *thumb_w,
+                        bottom: thumb_y + *thumb_h,
+                    }),
+                    *thumb_w,
+                    *thumb_h,
+                )
             }
-            PopupContent::Failed(_) => None,
+            PopupContent::Failed(_) => (None, 0, 0),
         };
 
         let mut state = WindowState {
@@ -927,6 +1657,16 @@ fn run_popup_thread(
             dpi,
             win_w,
             win_h,
+            view_w,
+            view_h,
+            scroll_x: 0,
+            scroll_y: 0,
+            vscroll_rect: None,
+            hscroll_rect: None,
+            vscroll_thumb: None,
+            hscroll_thumb: None,
+            drag: None,
+            zoom: MIN_ZOOM,
             thumb_rect,
             open_on_click: config.open_on_click,
             opened: false,
@@ -997,11 +1737,31 @@ fn run_popup_thread(
                     );
                 }
 
+                // Install a short-lived low-level mouse wheel hook for the popup's lifetime
+                // so scrolling over the thumbnail zooms reliably even while Explorer's
+                // `#32768` menu loop holds focus/capture.
+                HOOK_HWND.store(raw, Ordering::Release);
+                update_hook_rects(hwnd, &state);
+                // SAFETY: `mouse_ll_hook_proc` is a valid hook procedure running on this
+                // thread's message loop; always unhooked immediately after the loop exits.
+                let mouse_hook =
+                    unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_hook_proc), None, 0) }
+                        .ok();
+
                 let mut msg = MSG::default();
                 while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
                     unsafe {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
+                    }
+                }
+
+                let _ = HOOK_HWND.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
+                HOOK_SCROLL_DRAGGING.store(false, Ordering::Release);
+                if let Some(hook) = mouse_hook {
+                    // SAFETY: Releases the hook installed above on the same thread.
+                    unsafe {
+                        let _ = UnhookWindowsHookEx(hook);
                     }
                 }
             } else {
