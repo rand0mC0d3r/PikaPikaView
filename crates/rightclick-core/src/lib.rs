@@ -752,7 +752,13 @@ mod tests {
             w: 4.0,
             h: 4.0,
         };
-        assert!(!resample_pbgra_viewport(&src, (0, 4), full, &mut dst, (4, 4)));
+        assert!(!resample_pbgra_viewport(
+            &src,
+            (0, 4),
+            full,
+            &mut dst,
+            (4, 4)
+        ));
         assert!(!resample_pbgra_viewport(
             &src,
             (4, 4),
