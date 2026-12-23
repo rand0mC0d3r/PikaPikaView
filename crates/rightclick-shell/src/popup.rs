@@ -30,12 +30,13 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, BeginPaint, BitBlt, CLIP_DEFAULT_PRECIS,
-    CreateCompatibleDC, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_QUALITY, DT_CENTER,
-    DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
-    EndPaint, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, FillRect, GetMonitorInfoW, HALFTONE, HBITMAP,
-    HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode,
-    SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
+    CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
+    DEFAULT_QUALITY, DT_CENTER, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC,
+    DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, FillRect,
+    GetMonitorInfoW, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    SRCCOPY, SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt,
+    TRANSPARENT,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1218,8 +1219,8 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: Balanced with `EndPaint` at the end of this arm.
-            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            if hdc.0.is_null() {
+            let screen_hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if screen_hdc.0.is_null() {
                 return LRESULT(0);
             }
 
@@ -1229,6 +1230,32 @@ unsafe extern "system" fn popup_wnd_proc(
                 let paint = &state.paint;
                 let mut client = RECT::default();
                 let _ = unsafe { GetClientRect(hwnd, &mut client) };
+                let buf_w = (client.right - client.left).max(0);
+                let buf_h = (client.bottom - client.top).max(0);
+
+                // Render the entire frame off-screen and present via a single BitBlt
+                // to eliminate flicker while zooming or dragging scrollbars.
+                let (back_dc, back_bmp, prev_back_bmp) = if buf_w > 0 && buf_h > 0 {
+                    // SAFETY: Compatible DC and bitmap sized to the client rect; cleaned up below.
+                    unsafe {
+                        let dc = CreateCompatibleDC(Some(screen_hdc));
+                        if !dc.0.is_null() {
+                            let bmp = CreateCompatibleBitmap(screen_hdc, buf_w, buf_h);
+                            if !bmp.0.is_null() {
+                                let prev = SelectObject(dc, HGDIOBJ(bmp.0));
+                                (Some(dc), Some(bmp), prev)
+                            } else {
+                                let _ = DeleteDC(dc);
+                                (None, None, HGDIOBJ::default())
+                            }
+                        } else {
+                            (None, None, HGDIOBJ::default())
+                        }
+                    }
+                } else {
+                    (None, None, HGDIOBJ::default())
+                };
+                let hdc = back_dc.unwrap_or(screen_hdc);
 
                 // Subtle outer border + background using cached brushes.
                 unsafe {
@@ -1433,6 +1460,16 @@ unsafe extern "system" fn popup_wnd_proc(
                                 DT_CENTER | DT_VCENTER | DT_WORDBREAK,
                             );
                         }
+                    }
+                }
+
+                if let (Some(dc), Some(bmp)) = (back_dc, back_bmp) {
+                    // SAFETY: Presents the completed off-screen frame and frees GDI handles.
+                    unsafe {
+                        let _ = BitBlt(screen_hdc, 0, 0, buf_w, buf_h, Some(dc), 0, 0, SRCCOPY);
+                        let _ = SelectObject(dc, prev_back_bmp);
+                        let _ = DeleteObject(HGDIOBJ(bmp.0));
+                        let _ = DeleteDC(dc);
                     }
                 }
             }
