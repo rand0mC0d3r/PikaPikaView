@@ -20,7 +20,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rightclick_core::{
@@ -46,19 +46,20 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
     RegQueryValueExW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    CREATESTRUCTW, CS_DBLCLKS, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, EnumThreadWindows, GWLP_USERDATA, GetClassNameW, GetClientRect, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT,
-    PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WHEEL_DELTA, WM_APP, WM_CLOSE, WM_CREATE,
-    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG,
+    MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    WH_MOUSE_LL, WHEEL_DELTA, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR, w};
 
@@ -79,6 +80,7 @@ const WM_APP_ZOOM: u32 = WM_APP + 1;
 const WM_APP_SCROLL_DOWN: u32 = WM_APP + 2;
 const WM_APP_SCROLL_MOVE: u32 = WM_APP + 3;
 const WM_APP_SCROLL_UP: u32 = WM_APP + 4;
+const WM_APP_OPEN_IMAGE: u32 = WM_APP + 5;
 const MIN_ZOOM: f64 = 1.0;
 const MAX_ZOOM: f64 = 32.0;
 const ZOOM_STEP: f64 = 1.25;
@@ -102,9 +104,15 @@ const MENU_CLASS_UTF16: [u16; 6] = [
 static ACTIVE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// Screen-space hit-test rects for the active `WH_MOUSE_LL` hook (zoom wheel + scrollbar capture).
+/// Screen-space hit-test rects for the active `WH_MOUSE_LL` hook (zoom wheel, scrollbar capture, thumbnail double-click).
 static HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_SCROLL_DRAGGING: AtomicBool = AtomicBool::new(false);
+static HOOK_OPEN_ON_CLICK: AtomicBool = AtomicBool::new(false);
+static HOOK_THUMB_PRESS: AtomicBool = AtomicBool::new(false);
+static HOOK_HAS_LAST_CLICK: AtomicBool = AtomicBool::new(false);
+static HOOK_LAST_CLICK_TIME: AtomicU32 = AtomicU32::new(0);
+static HOOK_LAST_CLICK_X: AtomicI32 = AtomicI32::new(0);
+static HOOK_LAST_CLICK_Y: AtomicI32 = AtomicI32::new(0);
 static HOOK_THUMB_LEFT: AtomicI32 = AtomicI32::new(0);
 static HOOK_THUMB_TOP: AtomicI32 = AtomicI32::new(0);
 static HOOK_THUMB_RIGHT: AtomicI32 = AtomicI32::new(0);
@@ -242,6 +250,7 @@ unsafe extern "system" fn mouse_ll_hook_proc(code: i32, wparam: WPARAM, lparam: 
                         &HOOK_HSCROLL_BOTTOM,
                     );
                     if over_sb {
+                        HOOK_HAS_LAST_CLICK.store(false, Ordering::Release);
                         HOOK_SCROLL_DRAGGING.store(true, Ordering::Release);
                         // Consume the click so Explorer's `#32768` menu stays open!
                         // SAFETY: `PostMessageW` is thread-safe and non-blocking inside a hook.
@@ -255,6 +264,56 @@ unsafe extern "system" fn mouse_ll_hook_proc(code: i32, wparam: WPARAM, lparam: 
                         }
                         return LRESULT(1);
                     }
+
+                    let over_thumb = HOOK_OPEN_ON_CLICK.load(Ordering::Acquire)
+                        && pt_in_hook_rect(
+                            info.pt.x,
+                            info.pt.y,
+                            &HOOK_THUMB_LEFT,
+                            &HOOK_THUMB_TOP,
+                            &HOOK_THUMB_RIGHT,
+                            &HOOK_THUMB_BOTTOM,
+                        );
+                    if over_thumb {
+                        HOOK_THUMB_PRESS.store(true, Ordering::Release);
+                        let is_dblclk = if HOOK_HAS_LAST_CLICK.load(Ordering::Acquire) {
+                            let prev_time = HOOK_LAST_CLICK_TIME.load(Ordering::Relaxed);
+                            let prev_x = HOOK_LAST_CLICK_X.load(Ordering::Relaxed);
+                            let prev_y = HOOK_LAST_CLICK_Y.load(Ordering::Relaxed);
+                            let dt = info.time.wrapping_sub(prev_time);
+                            // SAFETY: Simple system metric queries with no preconditions.
+                            let (dbl_ms, dx_max, dy_max) = unsafe {
+                                (
+                                    GetDoubleClickTime(),
+                                    GetSystemMetrics(SM_CXDOUBLECLK).max(0) / 2,
+                                    GetSystemMetrics(SM_CYDOUBLECLK).max(0) / 2,
+                                )
+                            };
+                            dt <= dbl_ms
+                                && (info.pt.x - prev_x).abs() <= dx_max
+                                && (info.pt.y - prev_y).abs() <= dy_max
+                        } else {
+                            false
+                        };
+
+                        if is_dblclk {
+                            HOOK_HAS_LAST_CLICK.store(false, Ordering::Release);
+                            // SAFETY: `PostMessageW` is thread-safe and non-blocking inside a hook.
+                            unsafe {
+                                let _ =
+                                    PostMessageW(target, WM_APP_OPEN_IMAGE, WPARAM(0), LPARAM(0));
+                            }
+                        } else {
+                            HOOK_LAST_CLICK_TIME.store(info.time, Ordering::Relaxed);
+                            HOOK_LAST_CLICK_X.store(info.pt.x, Ordering::Relaxed);
+                            HOOK_LAST_CLICK_Y.store(info.pt.y, Ordering::Relaxed);
+                            HOOK_HAS_LAST_CLICK.store(true, Ordering::Release);
+                        }
+                        // Consume thumbnail clicks so the `#32768` menu stays open for the second click.
+                        return LRESULT(1);
+                    }
+
+                    HOOK_HAS_LAST_CLICK.store(false, Ordering::Release);
                 }
                 WM_MOUSEMOVE => {
                     if HOOK_SCROLL_DRAGGING.load(Ordering::Acquire) {
@@ -272,6 +331,7 @@ unsafe extern "system" fn mouse_ll_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 }
                 WM_LBUTTONUP => {
                     let was_dragging = HOOK_SCROLL_DRAGGING.swap(false, Ordering::AcqRel);
+                    let was_thumb_press = HOOK_THUMB_PRESS.swap(false, Ordering::AcqRel);
                     let over_sb = pt_in_hook_rect(
                         info.pt.x,
                         info.pt.y,
@@ -292,6 +352,9 @@ unsafe extern "system" fn mouse_ll_hook_proc(code: i32, wparam: WPARAM, lparam: 
                         unsafe {
                             let _ = PostMessageW(target, WM_APP_SCROLL_UP, WPARAM(0), LPARAM(0));
                         }
+                        return LRESULT(1);
+                    }
+                    if was_thumb_press {
                         return LRESULT(1);
                     }
                 }
@@ -793,24 +856,6 @@ fn apply_scroll_drag(hwnd: HWND, state: &mut WindowState, cx: i32, cy: i32) {
     }
 }
 
-fn maybe_open_on_lbutton_click(hwnd: HWND, state: &mut WindowState) -> bool {
-    if !state.open_on_click
-        || state.opened
-        || state.drag.is_some()
-        || HOOK_SCROLL_DRAGGING.load(Ordering::Acquire)
-    {
-        return false;
-    }
-    let lbutton_state = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) };
-    let lbutton_pressed = (lbutton_state as u16 & 0x8001) != 0;
-    if lbutton_pressed && point_in_thumb_screen(hwnd, state.thumb_rect) {
-        state.opened = true;
-        open_with_default_viewer(&state.path);
-        return true;
-    }
-    false
-}
-
 fn trigger_open_once(hwnd: HWND, state: &mut WindowState) {
     if state.opened {
         return;
@@ -1229,17 +1274,6 @@ unsafe extern "system" fn popup_wnd_proc(
             let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
             if !state_ptr.is_null() {
                 let state = unsafe { &mut *state_ptr };
-                // Do NOT cancel `state.drag` via `GetAsyncKeyState(VK_LBUTTON)` here:
-                // because `mouse_ll_hook_proc` swallows `WM_LBUTTONDOWN` to keep Explorer's
-                // `#32768` menu open, Windows does not mark `VK_LBUTTON` as down in async state.
-                // Dragging ends cleanly on `WM_APP_SCROLL_UP`.
-                if state.drag.is_none() && maybe_open_on_lbutton_click(hwnd, state) {
-                    unsafe {
-                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
-                    return LRESULT(0);
-                }
-
                 let menu_gone = unsafe {
                     !IsWindow(Some(state.menu_hwnd)).as_bool()
                         || !IsWindowVisible(state.menu_hwnd).as_bool()
@@ -1343,6 +1377,16 @@ unsafe extern "system" fn popup_wnd_proc(
                 state.drag = None;
             }
             HOOK_SCROLL_DRAGGING.store(false, Ordering::Release);
+            LRESULT(0)
+        }
+        WM_APP_OPEN_IMAGE => {
+            let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+            if !state_ptr.is_null() {
+                let state = unsafe { &mut *state_ptr };
+                if state.open_on_click {
+                    trigger_open_once(hwnd, state);
+                }
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -1637,7 +1681,7 @@ unsafe extern "system" fn popup_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDBLCLK => {
             let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
             if !state_ptr.is_null() {
                 let state = unsafe { &mut *state_ptr };
@@ -1675,14 +1719,6 @@ unsafe extern "system" fn popup_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE => {
-            // Explorer often releases `RightClickMenu` (posting `WM_CLOSE`) the instant
-            // `#32768` dismisses on left-click before the next `WM_TIMER` tick fires.
-            // Check once more before destroying the window so image clicks aren't lost.
-            let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
-            if !state_ptr.is_null() {
-                let state = unsafe { &mut *state_ptr };
-                let _ = maybe_open_on_lbutton_click(hwnd, state);
-            }
             unsafe {
                 let _ = KillTimer(Some(hwnd), WATCH_TIMER_ID);
                 let _ = DestroyWindow(hwnd);
@@ -1816,6 +1852,7 @@ fn run_popup_thread(
         let hinstance = HINSTANCE(hmodule.0);
 
         let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(popup_wnd_proc),
             hInstance: hinstance,
             // SAFETY: `IDC_ARROW` is a built-in system cursor resource.
@@ -1913,8 +1950,6 @@ fn run_popup_thread(
             };
             if !is_cancelled(&stop, generation) && menu_still_open {
                 ACTIVE_HWND.store(raw, Ordering::Release);
-                // Clear any stale left-button transition bit before watching for clicks.
-                let _ = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) };
                 // Re-read menu rect immediately before showing so cold-start layout
                 // adjustments and z-order are both up to date on the very first click.
                 let (show_x, show_y) = if let Some(latest_rect) = read_menu_rect(menu_hwnd) {
@@ -1935,9 +1970,13 @@ fn run_popup_thread(
                     );
                 }
 
-                // Install a short-lived low-level mouse wheel hook for the popup's lifetime
-                // so scrolling over the thumbnail zooms reliably even while Explorer's
+                // Install a short-lived low-level mouse hook for the popup's lifetime
+                // so scrolling over the thumbnail zooms, dragging scrollbars works, and
+                // double-clicking the thumbnail opens the image even while Explorer's
                 // `#32768` menu loop holds focus/capture.
+                HOOK_OPEN_ON_CLICK.store(state.open_on_click, Ordering::Release);
+                HOOK_THUMB_PRESS.store(false, Ordering::Release);
+                HOOK_HAS_LAST_CLICK.store(false, Ordering::Release);
                 HOOK_HWND.store(raw, Ordering::Release);
                 update_hook_rects(hwnd, &state);
                 // SAFETY: `mouse_ll_hook_proc` is a valid hook procedure running on this
@@ -1956,6 +1995,9 @@ fn run_popup_thread(
 
                 let _ = HOOK_HWND.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
                 HOOK_SCROLL_DRAGGING.store(false, Ordering::Release);
+                HOOK_THUMB_PRESS.store(false, Ordering::Release);
+                HOOK_HAS_LAST_CLICK.store(false, Ordering::Release);
+                HOOK_OPEN_ON_CLICK.store(false, Ordering::Release);
                 if let Some(hook) = mouse_hook {
                     // SAFETY: Releases the hook installed above on the same thread.
                     unsafe {

@@ -34,7 +34,7 @@ It adds a native **PikaPikaView** item to the classic Windows Explorer context m
    - A DPI-scaled thumbnail preserving aspect ratio (no upscaling for small images).
    - Original resolution (`W × H`), file size (IEC units), detected image format, and decode time in milliseconds (`ms`).
 5. **Interactions:**
-   - **Click the preview image** to open it in your default Windows image viewer (if *Open image in default viewer when clicking the preview* is enabled—on by default).
+   - **Double-click the preview image** to open it in your default Windows image viewer (if *Open image in default viewer when double-clicking the preview* is enabled—on by default).
    - **Click the `PikaPikaView` menu item** to show a dialog with the file's metadata summary (name, path, format, size, dimensions, read-only attribute).
    - **Dismiss the menu** (or right-click another image) and the preview closes automatically.
 6. **Smart skipping:**
@@ -99,7 +99,7 @@ flowchart LR
     CFG -.->|"Read dynamically"| Worker
     THEME -.->|"Read dynamically"| GDI
     WIC -->|"32bppPBGRA -> HBITMAP"| GDI
-    GDI -->|"Left-click thumbnail"| OPEN
+    GDI -->|"Double-click thumbnail"| OPEN
 ```
 
 ### Summary of Connections
@@ -112,7 +112,7 @@ flowchart LR
 | `pikapikaview-popup` thread | Local image file (read-only) | Validates size and decodes the primary frame via WIC. |
 | `pikapikaview-popup` thread | `HKCU\Software\PikaPikaView` | Reads `OpenOnClick` and `PreviewSize` preferences dynamically (no restart needed). |
 | `pikapikaview-popup` thread | `HKCU\...\Themes\Personalize\AppsUseLightTheme` | Matches Windows light or dark mode colors for the popup card. |
-| `pikapikaview-popup` thread | Default Windows viewer (`ShellExecuteW`) | Opens the image only when the user clicks the preview thumbnail. |
+| `pikapikaview-popup` thread | Default Windows viewer (`ShellExecuteW`) | Opens the image only when the user double-clicks the preview thumbnail. |
 | Network / External servers | **None** | Fully offline. |
 
 ---
@@ -129,7 +129,7 @@ All writes are strictly **per-user (`HKEY_CURRENT_USER` / `HKCU`)**. PikaPikaVie
 | `Software\Classes\CLSID\{A7AA0327-26DA-4EB4-9AEF-E0F214BEDB55}\InprocServer32` | *(Default)* | `REG_SZ` | Full path to `rightclick_shell.dll` |
 | `Software\Classes\CLSID\{A7AA0327-26DA-4EB4-9AEF-E0F214BEDB55}\InprocServer32` | `ThreadingModel` | `REG_SZ` | `Apartment` (single-threaded apartment COM model) |
 | `Software\Classes\SystemFileAssociations\<ext>\ShellEx\ContextMenuHandlers\PikaPikaView` | *(Default)* | `REG_SZ` | Points to `{A7AA0327-26DA-4EB4-9AEF-E0F214BEDB55}` for each selected extension |
-| `Software\PikaPikaView` | `OpenOnClick` | `REG_DWORD` | `1` = open image on preview click (default), `0` = disabled *(set by installer)* |
+| `Software\PikaPikaView` | `OpenOnClick` | `REG_DWORD` | `1` = open image on preview double-click (default), `0` = disabled *(set by installer)* |
 | `Software\PikaPikaView` | `PreviewSize` | `REG_DWORD` | Max logical preview size in px at 96 DPI: `192`, `256` (default), `384`, or `512` *(clamped to 64–1024)* |
 | `Software\Microsoft\Windows\CurrentVersion\Uninstall\{A7AA0327-26DA-4EB4-9AEF-E0F214BEDB55}_is1` | `ModifyPath` | `REG_SZ` | Enables **Modify** in Windows Settings → Installed apps *(installer only)* |
 
@@ -189,7 +189,7 @@ On Windows 11, classic context menus impose strict limitations:
    - Uses a monotonic `ACTIVE_GENERATION` counter and `ACTIVE_HWND` slot so **at most one preview popup exists at a time** (spawning a new one posts `WM_CLOSE` to the previous one).
    - Polls `EnumThreadWindows` up to `150 × 10 ms` waiting for a visible `#32768` menu window with non-empty bounds.
    - Initializes STA COM (`CoInitializeEx`), decodes the image via WIC, creates a `WS_POPUP` window with `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST` and Windows 11 rounded corners (`DWMWCP_ROUND`), and renders with GDI + `AlphaBlend`.
-   - Runs a `60 ms` `WM_TIMER` to follow menu movement, close when the menu disappears, and detect left-clicks over the thumbnail via `GetAsyncKeyState(VK_LBUTTON)` (even when Explorer's menu loop holds mouse capture). Also does one final click check on `WM_CLOSE`.
+   - Runs a `60 ms` `WM_TIMER` to follow menu movement and close when the menu disappears, and uses a temporary `WH_MOUSE_LL` hook (active only while the popup is open) to handle zoom wheel, scrollbar dragging, and double-click detection over the thumbnail without prematurely closing Explorer's `#32768` menu.
    - Shows `IDC_HAND` cursor over the clickable thumbnail when `OpenOnClick` is enabled.
    - Frees its `HBITMAP` before calling `CoUninitialize`.
 5. **Command Click (`InvokeCommand`):** Closes the popup and opens a `MessageBoxW` displaying the file's metadata and dimensions.
@@ -263,7 +263,7 @@ Averaged over **10 consecutive opens** per WIC-generated synthetic test image (w
 Download and run the installer for your architecture (`arm64` or `x64`):
 
 - Installs per-user to `%LOCALAPPDATA%\Programs\PikaPikaView` (no admin required).
-- Lets you choose which image formats to enable, whether clicking the preview opens the image, and the preview size (`192`, `256`, `384`, or `512` px).
+- Lets you choose which image formats to enable, whether double-clicking the preview opens the image, and the preview size (`192`, `256`, `384`, or `512` px).
 - Saves a copy of the setup wizard as `PikaPikaView-Configure.exe` so you can change settings anytime via **Start Menu → Configure PikaPikaView** or **Windows Settings → Installed apps → Modify**.
 - Cleanly stops and restarts `explorer.exe` during upgrades or uninstallation so `rightclick_shell.dll` is replaced or deleted without a reboot.
 
