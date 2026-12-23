@@ -1433,7 +1433,6 @@ unsafe extern "system" fn popup_wnd_proc(
                         let gap = scale_for_dpi(INFO_GAP_LOGICAL, state.dpi);
                         let info_h = scale_for_dpi(INFO_HEIGHT_LOGICAL, state.dpi);
                         let win_w = client.right - client.left;
-                        let win_h = client.bottom - client.top;
                         let view_w = state.view_w.max(1);
                         let view_h = state.view_h.max(1);
                         let (thumb_x, thumb_y) = match state.thumb_rect {
@@ -1564,33 +1563,21 @@ unsafe extern "system" fn popup_wnd_proc(
                                 "{}  •  {decode_ms:.1} ms  •  {scale_text}",
                                 format.as_str()
                             );
-                            let line3 = if state.zoom > 1.005 {
-                                let zoom_pct = (state.zoom * 100.0).round() as u32;
-                                format!("Popup {win_w} × {win_h}  •  Zoom {zoom_pct}%")
-                            } else {
-                                format!("Popup {win_w} × {win_h}")
-                            };
                             let info_top = state
                                 .hscroll_rect
                                 .map(|r| r.bottom)
                                 .unwrap_or(thumb_y + view_h)
                                 + gap;
-                            let row_h = info_h / 3;
+                            let half_h = info_h / 2;
                             let mut r1 = RECT {
                                 left: pad,
                                 top: info_top,
                                 right: (win_w - pad).max(pad),
-                                bottom: info_top + row_h,
+                                bottom: info_top + half_h,
                             };
                             let mut r2 = RECT {
                                 left: pad,
-                                top: info_top + row_h,
-                                right: (win_w - pad).max(pad),
-                                bottom: info_top + row_h * 2,
-                            };
-                            let mut r3 = RECT {
-                                left: pad,
-                                top: info_top + row_h * 2,
+                                top: info_top + half_h,
                                 right: (win_w - pad).max(pad),
                                 bottom: info_top + info_h,
                             };
@@ -1606,14 +1593,6 @@ unsafe extern "system" fn popup_wnd_proc(
                                 hdc,
                                 &mut r2,
                                 &line2,
-                                paint.palette.text_secondary,
-                                paint.font_secondary,
-                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                            );
-                            draw_label(
-                                hdc,
-                                &mut r3,
-                                &line3,
                                 paint.palette.text_secondary,
                                 paint.font_secondary,
                                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,

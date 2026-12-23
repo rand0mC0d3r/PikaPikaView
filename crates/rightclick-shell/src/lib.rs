@@ -55,7 +55,7 @@ const SEVERITY_SUCCESS: u32 = 0;
 /// Logical (96-DPI) layout constants shared with `popup.rs`.
 pub(crate) const PADDING_LOGICAL: i32 = 10;
 pub(crate) const INFO_GAP_LOGICAL: i32 = 8;
-pub(crate) const INFO_HEIGHT_LOGICAL: i32 = 50;
+pub(crate) const INFO_HEIGHT_LOGICAL: i32 = 34;
 pub(crate) const MIN_PANEL_WIDTH_LOGICAL: i32 = 180;
 
 /// Tracks active COM objects, `LockServer` calls, and popup worker threads for `DllCanUnloadNow`.
