@@ -31,15 +31,11 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HBITMAP,
     HGDIOBJ,
 };
-use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
-};
 use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, IClassFactory, IClassFactory_Impl, IDataObject, TYMED_HGLOBAL,
 };
 use windows::Win32::System::Ole::{CF_HDROP, ReleaseStgMedium};
-use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::Registry::HKEY;
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
@@ -50,10 +46,11 @@ use windows::Win32::UI::Shell::{
     IContextMenu2_Impl, IContextMenu3, IContextMenu3_Impl, IShellExtInit, IShellExtInit_Impl,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    HMENU, InsertMenuItemW, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MENUITEMINFOW, MFT_STRING,
-    MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STRING, MessageBoxW,
+    HMENU, InsertMenuItemW, MENUITEMINFOW, MFT_STRING, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID,
+    MIIM_STRING,
 };
-use windows_core::{BOOL, GUID, HRESULT, Interface, PCWSTR, PSTR, PWSTR, Result, implement};
+use windows_core::{BOOL, GUID, HRESULT, Interface, PSTR, PWSTR, Result, implement};
+use winsafe::{GetFileAttributes, HKEY as WsHkey, HWND as WsHwnd, RegistryValue, co};
 
 use popup::PopupHandle;
 
@@ -103,23 +100,14 @@ pub(crate) fn to_wide_null(text: &str) -> Vec<u16> {
 
 /// Checks Windows 11 app theme preference (`AppsUseLightTheme`).
 fn is_dark_theme() -> bool {
-    let subkey = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-    let value_name = to_wide_null("AppsUseLightTheme");
-    let mut data: u32 = 1;
-    let mut data_size = std::mem::size_of::<u32>() as u32;
-    // SAFETY: Valid NUL-terminated UTF-16 strings and properly sized output buffer.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            PCWSTR(value_name.as_ptr()),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut data as *mut u32 as *mut c_void),
-            Some(&mut data_size),
-        )
-    };
-    if status.is_ok() { data == 0 } else { true }
+    match WsHkey::CURRENT_USER.RegGetValue(
+        Some(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+        Some("AppsUseLightTheme"),
+        co::RRF::RT_REG_DWORD,
+    ) {
+        Ok(RegistryValue::Dword(v)) => v == 0,
+        _ => true,
+    }
 }
 
 /// Theme-aware palette (BGR `COLORREF`).
@@ -150,17 +138,14 @@ pub(crate) fn current_palette() -> Palette {
 
 /// Checks whether a file path is a local, non-placeholder regular file.
 fn is_local_accessible_file(path: &Path) -> bool {
-    let wide = to_wide_null(&path.to_string_lossy());
-    // SAFETY: `wide` is a valid NUL-terminated UTF-16 buffer for the duration of the call.
-    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
-    if attrs == INVALID_FILE_ATTRIBUTES {
+    let Ok(attrs) = GetFileAttributes(&path.to_string_lossy()) else {
         return false;
-    }
+    };
 
-    let skip_mask = FILE_ATTRIBUTE_OFFLINE.0
-        | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
-        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
-    (attrs & skip_mask) == 0
+    let skip_mask = co::FILE_ATTRIBUTE::OFFLINE
+        | co::FILE_ATTRIBUTE::RECALL_ON_OPEN
+        | co::FILE_ATTRIBUTE::RECALL_ON_DATA_ACCESS;
+    !attrs.has(skip_mask)
 }
 
 /// Copies a UTF-16 string into a caller-provided buffer with NUL termination.
@@ -533,26 +518,19 @@ impl IContextMenu_Impl for RightClickMenu_Impl {
                     (
                         "PikaPikaView — File Info",
                         meta.format_summary(),
-                        MB_OK | MB_ICONINFORMATION,
+                        co::MB::OK | co::MB::ICONINFORMATION,
                     )
                 }
                 Err(err) => (
                     "PikaPikaView — Error",
                     format!("Could not inspect file:\n{}\n\n{err}", path.display()),
-                    MB_OK | MB_ICONWARNING,
+                    co::MB::OK | co::MB::ICONWARNING,
                 ),
             };
 
-            let title_w = to_wide_null(title);
-            let body_w = to_wide_null(&body);
-            unsafe {
-                MessageBoxW(
-                    Some(info.hwnd),
-                    PCWSTR(body_w.as_ptr()),
-                    PCWSTR(title_w.as_ptr()),
-                    flags,
-                );
-            }
+            // SAFETY: `info.hwnd` is provided by Explorer for the duration of `InvokeCommand`.
+            let hwnd = unsafe { WsHwnd::from_ptr(info.hwnd.0) };
+            let _ = hwnd.MessageBox(&body, title, flags);
 
             Ok(())
         }));

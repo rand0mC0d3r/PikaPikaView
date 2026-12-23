@@ -31,6 +31,7 @@ dependencies = [
  "rightclick-core",
  "windows",
  "windows-core",
+ "winsafe",
 ]
 
 [[package]]
@@ -188,3 +189,9 @@ checksum = "186ef23b1710095987bf5281bd19e3669934d4353946f24cbdcfd0ed4f2deff6"
 dependencies = [
  "windows-core",
 ]
+
+[[package]]
+name = "winsafe"
+version = "0.0.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ef0ffc427f045c0cc9ebffd6f4f91153dcd2a1547b5c3c29ee3f541e16e95c6"
