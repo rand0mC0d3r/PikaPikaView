@@ -1,4 +1,7 @@
-# PikaPikaView
+<p align="center">
+  <img src="PikaPikaView%20Gradient%20Logo.png" alt="PikaPikaView Logo" width="160" />
+</p>
+
 
 **PikaPikaView** is a lightweight, native Windows 11 classic context-menu image preview shell extension written in **Rust** (`edition = "2024"`, MSVC, ARM64 & x64).
 
