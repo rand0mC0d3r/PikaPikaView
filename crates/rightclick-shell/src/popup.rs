@@ -83,6 +83,7 @@ const MIN_ZOOM: f64 = 1.0;
 const MAX_ZOOM: f64 = 32.0;
 const ZOOM_STEP: f64 = 1.25;
 const WORK_AREA_MARGIN_LOGICAL: i32 = 24;
+const MAX_POPUP_WIDTH_PX: i32 = 750;
 const SCROLLBAR_TRACK_LOGICAL: i32 = 8;
 const SCROLLBAR_GAP_LOGICAL: i32 = 3;
 const SCROLLBAR_MIN_THUMB_LOGICAL: i32 = 24;
@@ -1090,7 +1091,8 @@ fn apply_zoom(hwnd: HWND, state: &mut WindowState, wheel_delta: i32) {
 
     let work = monitor_work_area(&state.last_menu_rect);
     let max_popup_h = ((work.bottom - work.top) / 2).max(base_thumb_h + pad * 2 + gap + info_h);
-    let max_inner_w = ((work.right - work.left) - margin - pad * 2).max(base_thumb_w);
+    let max_popup_w = ((work.right - work.left) - margin).min(MAX_POPUP_WIDTH_PX);
+    let max_inner_w = (max_popup_w - pad * 2).max(1);
     let max_inner_h = (max_popup_h - pad * 2 - gap - info_h).max(base_thumb_h);
 
     let mut need_h = new_scaled_w > max_inner_w;
@@ -1110,7 +1112,7 @@ fn apply_zoom(hwnd: HWND, state: &mut WindowState, wheel_delta: i32) {
 
     let sb_v = if need_v { sb_reserve } else { 0 };
     let sb_h = if need_h { sb_reserve } else { 0 };
-    let win_w = (view_w + sb_v + pad * 2).max(min_w);
+    let win_w = (view_w + sb_v + pad * 2).max(min_w).min(MAX_POPUP_WIDTH_PX);
     let win_h = view_h + sb_h + pad * 2 + gap + info_h;
     let thumb_x = ((win_w - (view_w + sb_v)) / 2).max(pad);
     let thumb_y = pad;
@@ -1431,6 +1433,7 @@ unsafe extern "system" fn popup_wnd_proc(
                         let gap = scale_for_dpi(INFO_GAP_LOGICAL, state.dpi);
                         let info_h = scale_for_dpi(INFO_HEIGHT_LOGICAL, state.dpi);
                         let win_w = client.right - client.left;
+                        let win_h = client.bottom - client.top;
                         let view_w = state.view_w.max(1);
                         let view_h = state.view_h.max(1);
                         let (thumb_x, thumb_y) = match state.thumb_rect {
@@ -1544,29 +1547,50 @@ unsafe extern "system" fn popup_wnd_proc(
                                 let _ = FillRect(hdc, &ht, paint.thumb_brush);
                             }
 
+                            let orig_scale = if *orig_w > 0 {
+                                (*thumb_w as f64 / *orig_w as f64) * 100.0
+                            } else {
+                                100.0
+                            };
+                            let scale_text = if orig_scale < 10.0 {
+                                format!("{orig_scale:.1}%")
+                            } else {
+                                format!("{orig_scale:.0}%")
+                            };
+
                             let line1 =
                                 format!("{orig_w} × {orig_h}  •  {}", format_file_size(*file_size));
-                            let line2 = if state.zoom > 1.005 {
-                                let pct = (state.zoom * 100.0).round() as u32;
-                                format!("{}  •  {decode_ms:.1} ms  •  {pct}%", format.as_str())
+                            let line2 = format!(
+                                "{}  •  {decode_ms:.1} ms  •  {scale_text}",
+                                format.as_str()
+                            );
+                            let line3 = if state.zoom > 1.005 {
+                                let zoom_pct = (state.zoom * 100.0).round() as u32;
+                                format!("Popup {win_w} × {win_h}  •  Zoom {zoom_pct}%")
                             } else {
-                                format!("{}  •  {decode_ms:.1} ms", format.as_str())
+                                format!("Popup {win_w} × {win_h}")
                             };
                             let info_top = state
                                 .hscroll_rect
                                 .map(|r| r.bottom)
                                 .unwrap_or(thumb_y + view_h)
                                 + gap;
-                            let half_h = info_h / 2;
+                            let row_h = info_h / 3;
                             let mut r1 = RECT {
                                 left: pad,
                                 top: info_top,
                                 right: (win_w - pad).max(pad),
-                                bottom: info_top + half_h,
+                                bottom: info_top + row_h,
                             };
                             let mut r2 = RECT {
                                 left: pad,
-                                top: info_top + half_h,
+                                top: info_top + row_h,
+                                right: (win_w - pad).max(pad),
+                                bottom: info_top + row_h * 2,
+                            };
+                            let mut r3 = RECT {
+                                left: pad,
+                                top: info_top + row_h * 2,
                                 right: (win_w - pad).max(pad),
                                 bottom: info_top + info_h,
                             };
@@ -1582,6 +1606,14 @@ unsafe extern "system" fn popup_wnd_proc(
                                 hdc,
                                 &mut r2,
                                 &line2,
+                                paint.palette.text_secondary,
+                                paint.font_secondary,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                            );
+                            draw_label(
+                                hdc,
+                                &mut r3,
+                                &line3,
                                 paint.palette.text_secondary,
                                 paint.font_secondary,
                                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -1703,7 +1735,9 @@ fn load_content(path: &PathBuf, dpi: u32, max_dim_logical: u32) -> PopupContent 
         _ => return PopupContent::Failed("Cannot read file metadata".to_string()),
     };
 
-    let max_px = scale_for_dpi(max_dim_logical as i32, dpi).max(1) as u32;
+    let pad = scale_for_dpi(PADDING_LOGICAL, dpi);
+    let max_inner_w = (MAX_POPUP_WIDTH_PX - pad * 2).max(1);
+    let max_px = (scale_for_dpi(max_dim_logical as i32, dpi).max(1)).min(max_inner_w) as u32;
     match wic::decode_thumbnail(path, max_px) {
         Ok(thumb) => match wic::bgra_to_dib(thumb.thumb_w, thumb.thumb_h, &thumb.bgra) {
             Some((hbitmap, dib_bits)) => PopupContent::Ready {
@@ -1781,12 +1815,12 @@ fn run_popup_thread(
                 let gap = scale_for_dpi(INFO_GAP_LOGICAL, dpi);
                 let info_h = scale_for_dpi(INFO_HEIGHT_LOGICAL, dpi);
                 let min_w = scale_for_dpi(MIN_PANEL_WIDTH_LOGICAL, dpi);
-                let w = (thumb_w + pad * 2).max(min_w);
+                let w = (thumb_w + pad * 2).max(min_w).min(MAX_POPUP_WIDTH_PX);
                 let h = thumb_h + pad * 2 + gap + info_h;
                 (w, h)
             }
             PopupContent::Failed(_) => (
-                scale_for_dpi(ERROR_PANEL_WIDTH_LOGICAL, dpi),
+                scale_for_dpi(ERROR_PANEL_WIDTH_LOGICAL, dpi).min(MAX_POPUP_WIDTH_PX),
                 scale_for_dpi(ERROR_PANEL_HEIGHT_LOGICAL, dpi),
             ),
         };
