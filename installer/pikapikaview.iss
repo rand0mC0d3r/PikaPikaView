@@ -30,6 +30,8 @@
 #define AppRepoUrl "https://github.com/rand0mC0d3r/PikaPikaView"
 #define DllFile "rightclick_shell.dll"
 #define ConfigureExe "PikaPikaView-Configure.exe"
+#define ClassicMenuRawClsid "{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}"
+#define ClassicMenuClsid "{{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}"
 
 [Setup]
 AppId={{A7AA0327-26DA-4EB4-9AEF-E0F214BEDB55}
@@ -136,6 +138,10 @@ Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "Previ
 Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "PreviewSize"; ValueData: "384"; Flags: uninsdeletekey; Check: IsPreviewSizeSelected(2)
 Root: HKCU; Subkey: "Software\PikaPikaView"; ValueType: dword; ValueName: "PreviewSize"; ValueData: "512"; Flags: uninsdeletekey; Check: IsPreviewSizeSelected(3)
 
+; Optional: enable Windows 10 classic context menu (no uninsdeletekey — uninstall asks the user)
+Root: HKCU; Subkey: "Software\Classes\CLSID\{#ClassicMenuClsid}\InprocServer32"; ValueType: string; ValueName: ""; ValueData: ""; Check: IsClassicMenuSelected
+Root: HKCU; Subkey: "Software\Classes\CLSID\{#ClassicMenuClsid}"; Flags: deletekey dontcreatekey; Check: not IsClassicMenuSelected
+
 ; Clean up legacy handler names if present from earlier builds
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpg\ShellEx\ContextMenuHandlers\RustyClicks"; Flags: deletekey dontcreatekey
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\ShellEx\ContextMenuHandlers\RustyClicks"; Flags: deletekey dontcreatekey
@@ -168,6 +174,7 @@ var
   ExplorerStoppedForInstall: Boolean;
   ExplorerRestarted: Boolean;
   ExplorerStoppedForUninstall: Boolean;
+  RestoreWin11MenuOnUninstall: Boolean;
   ModifyMode: Boolean;
 
 function IsModifyMode(): Boolean;
@@ -188,6 +195,19 @@ end;
 function IsOpenOnClickSelected(): Boolean;
 begin
   Result := BehaviorPage.Values[0];
+end;
+
+function IsClassicMenuSelected(): Boolean;
+begin
+  Result := BehaviorPage.Values[1];
+end;
+
+function IsClassicMenuEnabled(): Boolean;
+begin
+  Result := RegKeyExists(
+    HKEY_CURRENT_USER,
+    'Software\Classes\CLSID\{#ClassicMenuRawClsid}\InprocServer32'
+  );
 end;
 
 function IsPreviewSizeSelected(SizeIndex: Integer): Boolean;
@@ -256,6 +276,7 @@ begin
     False
   );
   BehaviorPage.Add('Open image in default viewer when clicking the preview');
+  BehaviorPage.Add('Always show classic Windows 10 context menu (skip "Show more options")');
 
   PreviewSizePage := CreateInputOptionPage(
     BehaviorPage.ID,
@@ -271,6 +292,7 @@ begin
   PreviewSizePage.Add('Extra large (512 px)');
 
   HasExisting := RegKeyExists(HKEY_CURRENT_USER, 'Software\Classes\CLSID\{#RawClsid}');
+  BehaviorPage.Values[1] := IsClassicMenuEnabled();
   if HasExisting then
   begin
     FormatsPage.Values[0] := IsExtRegistered('.jpg');
@@ -377,6 +399,7 @@ end;
 function InitializeUninstall(): Boolean;
 begin
   ExplorerStoppedForUninstall := False;
+  RestoreWin11MenuOnUninstall := False;
   Result := True;
 
   if not UninstallSilent() then
@@ -389,6 +412,22 @@ begin
     ) = IDNO then
     begin
       Result := False;
+      Exit;
+    end;
+
+    if IsClassicMenuEnabled() then
+    begin
+      if MsgBox(
+        'The classic Windows 10 context menu is currently enabled.' + #13#10 + #13#10 +
+        'Do you want to restore the default Windows 11 context menu?' + #13#10 + #13#10 +
+        '  • Yes — Restore the Windows 11 menu' + #13#10 +
+        '  • No  — Keep the classic Windows 10 menu',
+        mbConfirmation,
+        MB_YESNO
+      ) = IDYES then
+      begin
+        RestoreWin11MenuOnUninstall := True;
+      end;
     end;
   end;
 end;
@@ -399,6 +438,14 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
+    if RestoreWin11MenuOnUninstall then
+    begin
+      RegDeleteKeyIncludingSubkeys(
+        HKEY_CURRENT_USER,
+        'Software\Classes\CLSID\{#ClassicMenuRawClsid}'
+      );
+    end;
+
     { Stop Explorer so it releases rightclick_shell.dll before deletion }
     if Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM explorer.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     begin
